@@ -14,17 +14,63 @@ over at the [IndieBits][0] community, where we have a [dedicated section][1]
 for boringproxy support. If you think you've found a bug, or want to discuss
 development, please [open an issue][2].
 
-
 # What is boringproxy?
 
-If you have a webserver running on one computer (say your development laptop),
-and you want to expose it securely (ie HTTPS) via a public URL, boringproxy
-allows you to easily do that.
+boringproxy exposes services running on private machines (a development laptop,
+a home server, a container, a NAS, ...) through public HTTPS domains. It is a
+self-hosted alternative to tools like Cloudflare Tunnel and ngrok.
+
+boringproxy has evolved from the original SSH/sshd port-forwarding design into
+an outbound, **cloudflared-style QUIC tunnel**:
+
+- A **server** runs on a machine with a public IP. It terminates TLS, serves the
+  web UI/API, and accepts outbound **connector** sessions over QUIC.
+- A **client/connector** runs next to your service and dials out to the server.
+  It does not need an SSH server, an `.ssh` directory, or any inbound ports.
+- Each connector opens one or more QUIC connections to the server. Every
+  public request, WebSocket, SSE stream, or raw TCP/TLS connection is carried as
+  an independent multiplexed stream over those connections.
+- The server routes each request to a connected client session and the
+  connector dials the configured local backend address/port.
+
+```
+Public clients
+  │  HTTPS (TCP: HTTP/1.1, HTTP/2)
+  │  HTTPS (UDP: HTTP/3)
+  │  Raw TLS / passthrough (TCP)
+  ▼
+boringproxy server  ── QUIC/UDP (multiplexed streams) ──▶  connector  ──▶  local backend
+(public edge,         initialized outbound by connector
+ certs, UI/API)
+```
+
+## Features
+
+- **Outbound QUIC tunnels** with a transport-agnostic multiplexed session
+  layer (QUIC is the current implementation).
+- **No SSH or inbound firewall rules on the connector**; it only needs outbound
+  UDP access to the server's tunnel port.
+- **Public edge protocols**: HTTP/2 over TCP and HTTP/3 over UDP on the HTTPS
+  port. The server proxies HTTP tunnels with Go's `httputil.ReverseProxy`,
+  including WebSocket upgrades and server-sent events (SSE).
+- **TLS termination modes** per tunnel: server HTTPS, server raw TLS, and TLS
+  passthrough. Legacy `client` / `client-tls` values in existing databases or
+  API calls are normalized to `server` / `server-tls`.
+- **Automatic certificates** via certmagic (Let's Encrypt or a custom ACME CA),
+  including HTTP-01 and TLS-ALPN challenges.
+- **TakingNames.io integration** and per-user DNS TXT ownership verification for
+  non-admin users; admin users bypass ownership verification.
+- **Multi-connection and multi-replica connectors**: `-connections` opens
+  parallel sessions per client process, and multiple processes using the same
+  client name are pooled with round-robin stream selection.
+- **Web UI and HTTP API** for users, tokens, clients, and tunnels, with
+  per-tunnel basic auth and CSRF protection for cookie-authenticated requests.
+- **Prometheus metrics** at `/api/metrics` and a bundled HTTP load generator.
 
 **NOTE:** For information on downloading and running boringproxy, it's best to
 start on the website, [boringproxy.io](https://boringproxy.io/). The information
-in this README is just for building from source.
-
+in this README is for building from source and running the current QUIC tunnel
+version.
 
 # Building
 
@@ -36,16 +82,18 @@ git clone https://github.com/boringproxy/boringproxy
 cd boringproxy
 ```
 
-If you don't already have golang installed:
+boringproxy requires Go 1.26 or newer (the QUIC transport uses
+`github.com/quic-go/quic-go`). If you don't already have a suitable Go
+installation:
 
 ```bash
-./install_go.sh
+./scripts/install_go.sh
 source $HOME/.bashrc
 ```
 
-Make the logo image file. It gets baked into the executable so it needs to
-be available at build time. Note that you don't have to use the official
-logo for the build. Any PNG will do. It's currently just used for the favicon.
+Make the logo image file. It gets baked into the executable so it needs to be
+available at build time. Note that you don't have to use the official logo for
+the build. Any PNG will do. It's currently just used for the favicon.
 
 ```bash
 ./scripts/generate_logo.sh
@@ -56,6 +104,7 @@ go build
 ```
 
 To build with version information:
+
 ```bash
 go build -ldflags "-X main.Version=$(git describe --tags)"
 ```
@@ -68,29 +117,124 @@ sudo setcap cap_net_bind_service=+ep boringproxy
 
 # Running
 
+boringproxy has two primary commands: `server` and `client`.
+
 ## Server
 
-```bash
-./boringproxy server
-```
-
-The server terminates TLS on TCP 80/443 and accepts outbound connector sessions over QUIC on UDP port 443 by default. The public HTTPS edge supports HTTP/2 over TCP and HTTP/3 over UDP on the HTTPS port (sharing the tunnel UDP listener when `-tunnel-port` matches `-https-port`). Use `-tunnel-port` to change the QUIC tunnel port and make sure the UDP port is open in your firewall.
-
-## Client
+Start the public server:
 
 ```bash
-./boringproxy client -server bpdemo.brng.pro -token fKFIjefKDFLEFijKDFJKELJF -client-name demo-client -user demo-user
+./boringproxy server \
+  -admin-domain bp.example.com \
+  -acme-email you@example.com \
+  -accept-ca-terms
 ```
 
-The client connects outbound over QUIC; no SSH server or inbound ports are required. Use `-tunnel-port` if the server uses a non-default QUIC port, and `-connections` (default 2) to open multiple parallel multiplexed connections to the server. Multiple client processes/replicas using the same `-client-name` are supported; the server distributes new streams across their sessions.
+On first run you will be prompted for an admin domain if one is not configured.
+You can enter it manually or bootstrap it through TakingNames.io. Use
+`-print-login` to print an admin login link/token.
+
+The server listens for connector sessions over **QUIC on UDP 443** by default
+(`-tunnel-port`). The public edge listens on TCP 80/443 (`-http-port` /
+`-https-port`): HTTPS supports HTTP/2 over TCP and HTTP/3 over UDP on the HTTPS
+port. When `-tunnel-port` matches `-https-port` (the default), HTTP/3 shares
+the connector QUIC listener; otherwise HTTP/3 uses a separate QUIC listener on
+UDP `-https-port`. Make sure the relevant UDP port(s) are open in your firewall.
+
+HTTP/3 is available for the admin UI and `server` mode HTTP tunnels. Tunnels
+using raw forwarding modes (`server-tls` and `passthrough`) operate over TCP
+and reject HTTP/3 requests.
+
+### Server flags
+
+| Flag | Default | Description |
+| --- | --- | --- |
+| `-admin-domain` | | Override/configure the admin domain |
+| `-acme-email` | | Email for ACME (Let's Encrypt) registration |
+| `-accept-ca-terms` | `false` | Agree to the ACME CA terms automatically |
+| `-acme-use-staging` | `false` | Use Let's Encrypt staging servers |
+| `-acme-certificate-authority` | | Custom ACME CA URI |
+| `-http-port` | `80` | Insecure HTTP port (redirects to HTTPS by default) |
+| `-https-port` | `443` | Public HTTPS port; also the HTTP/3 UDP port |
+| `-allow-http` | `false` | Serve plain HTTP instead of redirecting to HTTPS |
+| `-tunnel-port` | `443` | QUIC UDP port for connector sessions |
+| `-public-ip` | | Public IP used for DNS/TakingNames setup |
+| `-db-dir` | | Directory for the JSON database |
+| `-cert-dir` | | Directory for certmagic certificate storage |
+| `-behind-proxy` | `false` | Trust incoming `X-Forwarded-For` from an upstream proxy |
+| `-print-login` | `false` | Print the admin login link and QR code |
+
+Automatic certificate issuance is enabled only when `-http-port` is 80 and
+`-https-port` is 443. With other ports, ACME management is disabled; use
+`-cert-dir` to persist certificate data and arrange certificates/certificate
+provisioning accordingly.
+
+## Client / connector
+
+Run the connector on the machine hosting your service:
+
+```bash
+./boringproxy client \
+  -server bp.example.com \
+  -token fKFIjefKDFLEFijKDFJKELJF \
+  -client-name demo-client \
+  -user demo-user
+```
+
+The connector connects outbound over QUIC, registers with the server, polls for
+tunnel changes, and accepts multiplexed streams. For each stream it dials the
+tunnel's configured `client_address`/`client_port` (default address
+`127.0.0.1`). No SSH server, SSH keys, certificate management, or inbound
+ports are required on the connector.
+
+Use `-connections` (default 2) to open multiple parallel QUIC connections from
+one connector process. You can also run multiple connector processes/replicas
+with the same `-client-name`; the server keeps all their sessions in a registry
+and distributes new streams across them. Sessions reconnect automatically with
+exponential backoff.
+
+### Client flags
+
+| Flag | Default | Description |
+| --- | --- | --- |
+| `-server` | required | Server address (host or host:port for the API) |
+| `-token` | required | Access token from the server |
+| `-client-name` | | Client name registered with the server |
+| `-user` | | User that owns the client/domain (admin tokens may target a user) |
+| `-tunnel-port` | `443` | Server QUIC UDP port |
+| `-connections` | `2` | Parallel QUIC connections per client process |
+| `-poll-interval-ms` | `2000` | Tunnel polling interval (minimum 100; 0 disables polling) |
+| `-dns-server` | | Custom DNS server for resolving the server/backends |
+| `-behind-proxy` | `false` | Whether the client is behind a proxy |
+
+## Tunnels and TLS termination
+
+Create tunnels in the server UI or API by specifying a public domain, the client
+name, the backend address/port, and a TLS termination mode:
+
+| Mode | UI label | Behavior |
+| --- | --- | --- |
+| `server` | Server HTTPS | TLS is terminated at the server. HTTP requests are reverse-proxied through a multiplexed stream. The public edge can use HTTP/2 over TCP or HTTP/3 over UDP, and the proxy supports WebSocket upgrades, SSE/streaming, and standard forwarded headers. |
+| `server-tls` | Server raw TLS | TLS is terminated at the server and the decrypted byte stream is forwarded raw over the tunnel. Useful for protocols that need TLS terminated at the edge but not HTTP-aware proxying. |
+| `passthrough` | Passthrough | The server forwards the raw TCP/TLS connection without terminating it. The backend must serve the certificate for the domain. HTTP/3 is not available in this mode. |
+
+Non-admin users must verify domain ownership with a DNS TXT record before
+creating tunnels. Tunnels can optionally be protected with HTTP basic auth from
+the UI; credentials are checked at the public edge and not forwarded upstream.
 
 ## Observability and load testing
 
-Admin tokens can read Prometheus-formatted counters from `https://<admin-domain>/api/metrics`:
+Admin tokens can read Prometheus-formatted counters from
+`https://<admin-domain>/api/metrics`:
 
 ```bash
 curl -H "Authorization: bearer <admin-token>" https://bpdemo.brng.pro/api/metrics
 ```
+
+Metrics include connector session counts, active/total streams, HTTP requests,
+HTTP proxy errors, stream-open errors, TLS handshake errors, backend dial
+errors, reconnects, bytes up/down, goroutines, and memory allocation. These
+atomic counters replace per-request logging on the hot path.
 
 A small HTTP load generator is included:
 
@@ -98,8 +242,39 @@ A small HTTP load generator is included:
 go run ./scripts/loadtest -url https://app.example.com/ -concurrency 256 -duration 30s
 ```
 
+Load test flags: `-url`, `-method`, `-duration`, `-concurrency`,
+`-timeout`, and `-insecure`.
+
+## Deployment
+
+- **Docker:** See [docker/server/docker-compose.yml](docker/server/docker-compose.yml)
+  and [docker/client/docker-compose.yml](docker/client/docker-compose.yml).
+  The server container exposes TCP 80/443 and UDP 443 for connector sessions and
+  HTTP/3. Client examples are under `docker/client/examples/`.
+- **systemd:** See [systemd/README.md](systemd/README.md) and the
+  [systemd/boringproxy-client.service](systemd/boringproxy-client.service)
+  unit. No `.ssh` directory or SSH daemon is required.
+- **Reverse proxy in front of boringproxy:** Use `-behind-proxy` when an
+  upstream proxy sets `X-Forwarded-For`, and keep `-tunnel-port` reachable on
+  UDP independently of TCP HTTP/HTTPS fronting.
+
+## Development
+
+```bash
+go test ./...
+go test -race ./...
+go vet ./...
+```
+
+The integration tests start real QUIC listeners on loopback with self-signed
+certificates and cover HTTP proxying/headers, SSE streaming, WebSocket upgrades,
+raw passthrough, registration authentication, multi-session round-robin,
+database route snapshots/legacy tunnel normalization, metrics output, and shared
+HTTP/3 + tunnel ALPN dispatch.
+
+Other commands: `boringproxy version`, `boringproxy help`, and `boringproxy
+tuntls` (a small raw TLS tunneling helper).
+
 [0]: https://forum.indiebits.io
-
 [1]: https://forum.indiebits.io/c/boringproxy-support/9
-
 [2]: https://github.com/boringproxy/boringproxy/issues
