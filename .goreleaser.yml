@@ -10,7 +10,7 @@ project_name: boringproxy
   # prerelease: auto
 
 builds:
-  - main: ./cmd/boringproxy
+  - main: .
     env:
       - CGO_ENABLED=0
     goos:

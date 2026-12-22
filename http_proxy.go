@@ -1,4 +1,4 @@
-package boringproxy
+package main
 
 import (
 	"crypto/subtle"

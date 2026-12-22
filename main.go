@@ -9,8 +9,6 @@ import (
 	"net"
 	"os"
 	"sync"
-
-	"github.com/boringproxy/boringproxy"
 )
 
 const usage = `Usage: %s [command] [flags]
@@ -83,7 +81,7 @@ func main() {
 			}
 		}
 	case "server":
-		boringproxy.Listen()
+		Listen()
 	case "client":
 		flagSet := flag.NewFlagSet(os.Args[0], flag.ExitOnError)
 		server := flagSet.String("server", "", "boringproxy server")
@@ -116,7 +114,7 @@ func main() {
 			fail(fmt.Sprintf("-poll-interval-ms must be at least %d, or 0 to disable polling", minPollInterval))
 		}
 
-		config := &boringproxy.ClientConfig{
+		config := &ClientConfig{
 			ServerAddr:     *server,
 			Token:          *token,
 			ClientName:     *name,
@@ -132,7 +130,7 @@ func main() {
 
 		ctx := context.Background()
 
-		client, err := boringproxy.NewClient(config)
+		client, err := NewClient(config)
 		if err != nil {
 			fmt.Fprintf(os.Stderr, err.Error())
 			os.Exit(1)

@@ -1,7 +1,7 @@
 //go:build linux
 // +build linux
 
-package boringproxy
+package main
 
 import "testing"
 

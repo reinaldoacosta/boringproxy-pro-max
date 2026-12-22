@@ -18,15 +18,15 @@ COPY go.* ./
 RUN go mod download
 COPY . .
 
-RUN cd cmd/boringproxy && CGO_ENABLED=0 GOOS=${GOOS} GOARCH=${GOARCH} \
+RUN CGO_ENABLED=0 GOOS=${GOOS} GOARCH=${GOARCH} \
 	go build -ldflags "-X main.Version=${VERSION}" \
-	-o boringproxy
+	-o boringproxy .
 
 FROM scratch
 EXPOSE 80 443
 WORKDIR /storage
 
-COPY --from=builder /build/cmd/boringproxy/boringproxy /
+COPY --from=builder /build/boringproxy /
 
 ENTRYPOINT ["/boringproxy"]
 CMD ["version"]

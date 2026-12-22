@@ -52,7 +52,6 @@ logo for the build. Any PNG will do. It's currently just used for the favicon.
 ```
 
 ```bash
-cd cmd/boringproxy
 go build
 ```
 
