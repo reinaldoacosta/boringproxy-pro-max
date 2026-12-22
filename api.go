@@ -26,6 +26,7 @@ func NewApi(config *Config, db *Database, auth *Auth, tunMan *TunnelManager) *Ap
 	api := &Api{config, db, auth, tunMan, mux}
 
 	mux.Handle("/tunnels", http.StripPrefix("/tunnels", http.HandlerFunc(api.handleTunnels)))
+	mux.HandleFunc("/tunnels/cleanup", api.handleTunnelCleanup)
 	mux.Handle("/users/", http.StripPrefix("/users", http.HandlerFunc(api.handleUsers)))
 	mux.Handle("/tokens/", http.StripPrefix("/tokens", http.HandlerFunc(api.handleTokens)))
 	mux.Handle("/clients/", http.StripPrefix("/clients", http.HandlerFunc(api.handleClients)))
@@ -131,6 +132,77 @@ func (a *Api) handleTunnels(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(405)
 		w.Write([]byte("Invalid method for /tunnels"))
 	}
+}
+
+// handleTunnelCleanup terminates an orphaned sshd listener holding the port
+// for a tunnel. Clients call this when registering their port forward fails,
+// which commonly happens after a previous client process crashed without
+// closing its SSH connection.
+func (a *Api) handleTunnelCleanup(w http.ResponseWriter, r *http.Request) {
+	if r.Method != "POST" {
+		w.WriteHeader(405)
+		io.WriteString(w, "Invalid method for /tunnels/cleanup")
+		return
+	}
+
+	r.ParseForm()
+
+	token, err := extractToken("access_token", r)
+	if err != nil {
+		w.WriteHeader(401)
+		io.WriteString(w, "No token provided")
+		return
+	}
+
+	tokenData, exists := a.db.GetTokenData(token)
+	if !exists {
+		w.WriteHeader(403)
+		io.WriteString(w, "Not authorized")
+		return
+	}
+
+	domain := r.Form.Get("domain")
+	if domain == "" {
+		w.WriteHeader(400)
+		io.WriteString(w, "Missing domain parameter")
+		return
+	}
+
+	tunnel, exists := a.db.GetTunnel(domain)
+	if !exists {
+		w.WriteHeader(404)
+		io.WriteString(w, "Tunnel doesn't exist")
+		return
+	}
+
+	if tokenData.Client != "" {
+		if tokenData.Client != tunnel.ClientName || tokenData.Owner != tunnel.Owner {
+			w.WriteHeader(403)
+			io.WriteString(w, "Token does not have proper permissions")
+			return
+		}
+	} else {
+		user, _ := a.db.GetUser(tokenData.Owner)
+		if !user.IsAdmin && tunnel.Owner != tokenData.Owner {
+			w.WriteHeader(403)
+			io.WriteString(w, "Not authorized")
+			return
+		}
+	}
+
+	killed, err := KillOrphanedTunnelListener(tunnel.TunnelPort)
+	if err != nil {
+		w.WriteHeader(500)
+		io.WriteString(w, err.Error())
+		return
+	}
+
+	if len(killed) == 0 {
+		io.WriteString(w, "No orphaned sshd listener found")
+		return
+	}
+
+	fmt.Fprintf(w, "Terminated orphaned sshd listeners: %v", killed)
 }
 
 func (a *Api) handleUsers(w http.ResponseWriter, r *http.Request) {

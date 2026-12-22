@@ -148,6 +148,14 @@ func (m *TunnelManager) DeleteTunnel(domain string) error {
 		return err
 	}
 
+	// Free the tunnel port if an sshd session is still holding it.
+	killed, cleanupErr := KillOrphanedTunnelListener(tunnel.TunnelPort)
+	if cleanupErr != nil {
+		log.Printf("Failed to clean up listener for deleted tunnel %s: %v", domain, cleanupErr)
+	} else if len(killed) > 0 {
+		log.Printf("Cleaned up listener(s) %v for deleted tunnel %s", killed, domain)
+	}
+
 	return nil
 }
 

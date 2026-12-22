@@ -6,15 +6,27 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io/ioutil"
+	"io"
 	"log"
 	"net"
 	"net/http"
+	"net/url"
+	"strings"
 	"sync"
 	"time"
 
 	"github.com/caddyserver/certmagic"
 	"golang.org/x/crypto/ssh"
+)
+
+const (
+	clientRequestTimeout   = 15 * time.Second
+	sshConnectTimeout      = 15 * time.Second
+	sshKeepAliveInterval   = 30 * time.Second
+	sshKeepAliveTimeout    = 20 * time.Second
+	minReconnectBackoff    = time.Second
+	maxReconnectBackoff    = 30 * time.Second
+	stableSessionThreshold = 30 * time.Second
 )
 
 type Client struct {
@@ -93,7 +105,22 @@ func NewClient(config *ClientConfig) (*Client, error) {
 
 	certConfig := certmagic.NewDefault()
 
+	transport := &http.Transport{
+		Proxy: http.ProxyFromEnvironment,
+		DialContext: (&net.Dialer{
+			Timeout:   10 * time.Second,
+			KeepAlive: 30 * time.Second,
+		}).DialContext,
+		ForceAttemptHTTP2:     true,
+		MaxIdleConns:          100,
+		MaxIdleConnsPerHost:   100,
+		IdleConnTimeout:       90 * time.Second,
+		TLSHandshakeTimeout:   10 * time.Second,
+		ExpectContinueTimeout: 1 * time.Second,
+	}
+
 	httpClient := &http.Client{
+		Transport: transport,
 		// Don't follow redirects
 		CheckRedirect: func(req *http.Request, via []*http.Request) error {
 			return http.ErrUseLastResponse
@@ -121,69 +148,125 @@ func NewClient(config *ClientConfig) (*Client, error) {
 
 func (c *Client) Run(ctx context.Context) error {
 
-	url := fmt.Sprintf("https://%s/api/clients/?client-name=%s", c.server, c.clientName)
-	if c.user != "" {
-		url = url + "&user=" + c.user
+	if err := c.register(ctx); err != nil {
+		return err
 	}
 
-	clientReq, err := http.NewRequest("POST", url, nil)
-	if err != nil {
-		return fmt.Errorf("Failed to create request for URL %s", url)
-	}
-	if len(c.token) > 0 {
-		clientReq.Header.Add("Authorization", "bearer "+c.token)
-	}
-	resp, err := c.httpClient.Do(clientReq)
-	if err != nil {
-		return fmt.Errorf("Failed to create client. Ensure the server is running. URL: %s", url)
-	}
-	defer resp.Body.Close()
+	var pollC <-chan time.Time
 
-	if resp.StatusCode != 200 {
-		body, err := ioutil.ReadAll(resp.Body)
-		if err != nil {
-			return fmt.Errorf("Failed to create client. HTTP Status code: %d. Failed to read body", resp.StatusCode)
-		}
-
-		msg := string(body)
-		return fmt.Errorf("Failed to create client. Are the user ('%s') and token correct? HTTP Status code: %d. Message: %s", c.user, resp.StatusCode, msg)
-	}
-
-	pollChan := make(chan struct{})
-
-	// A polling interval of 0 disables polling. Basically pollChan will
-	// remain blocked and never trigger in the select below.
+	// A polling interval of 0 disables polling. In that case pollC is nil,
+	// so the select below blocks until the context is cancelled.
 	if c.pollInterval > 0 {
-		go func() {
-			for {
-				<-time.After(time.Duration(c.pollInterval) * time.Millisecond)
-				pollChan <- struct{}{}
-			}
-		}()
+		ticker := time.NewTicker(time.Duration(c.pollInterval) * time.Millisecond)
+		defer ticker.Stop()
+		pollC = ticker.C
 	}
 
 	for {
 		err := c.PollTunnels(ctx)
-		if err != nil {
+		if err != nil && ctx.Err() == nil {
 			log.Print(err)
 		}
 
 		select {
 		case <-ctx.Done():
 			return nil
-		case <-pollChan:
+		case <-pollC:
 			// continue
 		}
 	}
+}
+
+// register creates/updates the client on the server. Transient failures
+// (network errors, 5xx) are retried with exponential backoff so that a client
+// started before the server, or during a server restart, recovers on its own.
+func (c *Client) register(ctx context.Context) error {
+	url := fmt.Sprintf("https://%s/api/clients/?client-name=%s", c.server, c.clientName)
+	if c.user != "" {
+		url = url + "&user=" + c.user
+	}
+
+	backoff := minReconnectBackoff
+
+	for {
+		err, permanent := c.tryRegister(ctx, url)
+		if err == nil {
+			return nil
+		}
+		if permanent {
+			return err
+		}
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+
+		log.Printf("Failed to register client (retrying in %s): %v", backoff, err)
+
+		timer := time.NewTimer(backoff)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return ctx.Err()
+		case <-timer.C:
+		}
+
+		backoff *= 2
+		if backoff > maxReconnectBackoff {
+			backoff = maxReconnectBackoff
+		}
+	}
+}
+
+func (c *Client) tryRegister(ctx context.Context, url string) (error, bool) {
+	reqCtx, cancel := context.WithTimeout(ctx, clientRequestTimeout)
+	defer cancel()
+
+	clientReq, err := http.NewRequestWithContext(reqCtx, "POST", url, nil)
+	if err != nil {
+		return fmt.Errorf("Failed to create request for URL %s", url), true
+	}
+	if len(c.token) > 0 {
+		clientReq.Header.Add("Authorization", "bearer "+c.token)
+	}
+	resp, err := c.httpClient.Do(clientReq)
+	if err != nil {
+		return fmt.Errorf("Failed to create client. Ensure the server is running. URL: %s", url), false
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode == 200 {
+		io.Copy(io.Discard, resp.Body)
+		return nil, false
+	}
+
+	body, readErr := io.ReadAll(io.LimitReader(resp.Body, 4096))
+	if readErr != nil {
+		return fmt.Errorf("Failed to create client. HTTP Status code: %d. Failed to read body", resp.StatusCode), true
+	}
+
+	msg := string(body)
+	err = fmt.Errorf("Failed to create client. Are the user ('%s') and token correct? HTTP Status code: %d. Message: %s", c.user, resp.StatusCode, msg)
+
+	// Client errors (bad token, missing parameters, etc.) will not fix
+	// themselves by retrying. Timeouts and rate limits are treated as
+	// transient.
+	permanent := resp.StatusCode >= 400 && resp.StatusCode < 500 &&
+		resp.StatusCode != http.StatusRequestTimeout &&
+		resp.StatusCode != http.StatusTooManyRequests
+
+	return err, permanent
 }
 
 func (c *Client) PollTunnels(ctx context.Context) error {
 
 	//log.Println("PollTunnels")
 
+	reqCtx, cancel := context.WithTimeout(ctx, clientRequestTimeout)
+	defer cancel()
+
 	url := fmt.Sprintf("https://%s/api/tunnels?client-name=%s", c.server, c.clientName)
 
-	listenReq, err := http.NewRequest("GET", url, nil)
+	listenReq, err := http.NewRequestWithContext(reqCtx, "GET", url, nil)
 	if err != nil {
 		return err
 	}
@@ -199,24 +282,35 @@ func (c *Client) PollTunnels(ctx context.Context) error {
 	defer resp.Body.Close()
 
 	if resp.StatusCode != 200 {
-		return errors.New("Failed to listen (not 200 status)")
+		io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+		return fmt.Errorf("Failed to listen (status %d)", resp.StatusCode)
 	}
 
-	etag := resp.Header["Etag"][0]
+	etag := resp.Header.Get("ETag")
 
-	if etag != c.previousEtag {
+	// If the ETag is present and unchanged, there is nothing to sync.
+	// If it is missing, fall through and process the body rather than
+	// panicking or silently skipping updates.
+	if etag != "" && etag == c.previousEtag {
+		io.Copy(io.Discard, resp.Body)
+		return nil
+	}
 
-		body, err := ioutil.ReadAll(resp.Body)
+	body, err := io.ReadAll(resp.Body)
+	if err != nil {
+		return err
+	}
 
-		tunnels := make(map[string]Tunnel)
+	tunnels := make(map[string]Tunnel)
 
-		err = json.Unmarshal(body, &tunnels)
-		if err != nil {
-			return err
-		}
+	err = json.Unmarshal(body, &tunnels)
+	if err != nil {
+		return err
+	}
 
-		c.SyncTunnels(ctx, tunnels)
+	c.SyncTunnels(ctx, tunnels)
 
+	if etag != "" {
 		c.previousEtag = etag
 	}
 
@@ -240,8 +334,11 @@ func (c *Client) SyncTunnels(ctx context.Context, serverTunnels map[string]Tunne
 		} else if newTun != tun {
 			log.Println("Restart tunnel", k)
 			c.cancelFuncsMutex.Lock()
-			c.cancelFuncs[k]()
+			cancel := c.cancelFuncs[k]
 			c.cancelFuncsMutex.Unlock()
+			if cancel != nil {
+				cancel()
+			}
 			bore = true
 		}
 
@@ -262,20 +359,26 @@ func (c *Client) SyncTunnels(ctx context.Context, serverTunnels map[string]Tunne
 	}
 
 	// delete any tunnels that no longer exist on server
-	for k, _ := range c.tunnels {
+	for k := range c.tunnels {
 		_, exists := serverTunnels[k]
 		if !exists {
 			log.Println("Kill tunnel", k)
 			c.cancelFuncsMutex.Lock()
-			c.cancelFuncs[k]()
-			c.cancelFuncsMutex.Unlock()
-
+			cancel := c.cancelFuncs[k]
 			delete(c.cancelFuncs, k)
+			c.cancelFuncsMutex.Unlock()
+			if cancel != nil {
+				cancel()
+			}
+
 			delete(c.tunnels, k)
 		}
 	}
 }
 
+// BoreTunnel keeps a tunnel connected until ctx is cancelled. If the SSH
+// connection drops (server restart, network blip, client sleep, etc.) it
+// reconnects with exponential backoff instead of silently giving up.
 func (c *Client) BoreTunnel(ctx context.Context, tunnel Tunnel) error {
 
 	log.Println("BoreTunnel", tunnel.Domain)
@@ -285,7 +388,51 @@ func (c *Client) BoreTunnel(ctx context.Context, tunnel Tunnel) error {
 		return fmt.Errorf("Unable to parse private key: %v", err)
 	}
 
-	//var hostKey ssh.PublicKey
+	backoff := minReconnectBackoff
+
+	for {
+		if ctx.Err() != nil {
+			return nil
+		}
+
+		started := time.Now()
+		err := c.runTunnelSession(ctx, tunnel, signer)
+		if ctx.Err() != nil {
+			return nil
+		}
+
+		if err != nil {
+			log.Printf("Tunnel %s disconnected: %v", tunnel.Domain, err)
+		} else {
+			log.Printf("Tunnel %s disconnected", tunnel.Domain)
+		}
+
+		// If the session was healthy for a while, reset the backoff so a
+		// long-lived tunnel reconnects promptly.
+		if time.Since(started) >= stableSessionThreshold {
+			backoff = minReconnectBackoff
+		}
+
+		log.Printf("Reconnecting tunnel %s in %s", tunnel.Domain, backoff)
+
+		timer := time.NewTimer(backoff)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return nil
+		case <-timer.C:
+		}
+
+		backoff *= 2
+		if backoff > maxReconnectBackoff {
+			backoff = maxReconnectBackoff
+		}
+	}
+}
+
+// runTunnelSession establishes a single SSH connection + port forward and
+// blocks until the connection fails, the listener closes, or ctx is cancelled.
+func (c *Client) runTunnelSession(ctx context.Context, tunnel Tunnel, signer ssh.Signer) error {
 
 	config := &ssh.ClientConfig{
 		User: tunnel.Username,
@@ -294,6 +441,7 @@ func (c *Client) BoreTunnel(ctx context.Context, tunnel Tunnel) error {
 		},
 		//HostKeyCallback: ssh.FixedHostKey(hostKey),
 		HostKeyCallback: ssh.InsecureIgnoreHostKey(),
+		Timeout:         sshConnectTimeout,
 	}
 
 	sshHost := fmt.Sprintf("%s:%d", tunnel.ServerAddress, tunnel.ServerPort)
@@ -303,6 +451,13 @@ func (c *Client) BoreTunnel(ctx context.Context, tunnel Tunnel) error {
 	}
 	defer client.Close()
 
+	sessionCtx, cancelSession := context.WithCancel(ctx)
+	defer cancelSession()
+
+	// Detect half-open connections and close dead SSH clients so the
+	// listener/Accept loops unblock and the outer loop can reconnect.
+	go c.sshKeepAlive(sessionCtx, client, tunnel.Domain)
+
 	bindAddr := "127.0.0.1"
 	if tunnel.AllowExternalTcp {
 		bindAddr = "0.0.0.0"
@@ -310,15 +465,33 @@ func (c *Client) BoreTunnel(ctx context.Context, tunnel Tunnel) error {
 	tunnelAddr := fmt.Sprintf("%s:%d", bindAddr, tunnel.TunnelPort)
 	listener, err := client.Listen("tcp", tunnelAddr)
 	if err != nil {
+		// A previous client crash or dropped connection can leave an
+		// orphaned sshd process holding this port. Ask the server to
+		// clean it up before the next reconnect attempt.
+		c.requestTunnelCleanup(ctx, tunnel)
 		return fmt.Errorf("Unable to register tcp forward for %s:%d %v", bindAddr, tunnel.TunnelPort, err)
 	}
 	defer listener.Close()
+
+	if tunnel.TlsTermination != "passthrough" {
+		// Manage certificates asynchronously so slow/failing ACME lookups
+		// never prevent the tunnel from serving or reconnecting.
+		go func() {
+			err := c.certConfig.ManageSync(sessionCtx, []string{tunnel.Domain})
+			if err != nil {
+				log.Printf("CertMagic error for %s: %v", tunnel.Domain, err)
+			}
+		}()
+	}
+
+	serveErr := make(chan error, 1)
 
 	if tunnel.TlsTermination == "client" {
 
 		tlsConfig := &tls.Config{
 			GetCertificate: c.certConfig.GetCertificate,
 			NextProtos:     []string{"h2", "acme-tls/1"},
+			MinVersion:     tls.VersionTLS12,
 		}
 		tlsListener := tls.NewListener(listener, tlsConfig)
 
@@ -329,14 +502,23 @@ func (c *Client) BoreTunnel(ctx context.Context, tunnel Tunnel) error {
 		})
 
 		httpServer := &http.Server{
-			Handler: httpMux,
+			Handler:           httpMux,
+			ReadHeaderTimeout: 30 * time.Second,
+			IdleTimeout:       120 * time.Second,
 		}
+		defer httpServer.Close()
 
 		// TODO: It seems inefficient to make a separate HTTP server for each TLS-passthrough tunnel,
 		// but the code is much simpler. The only alternative I've thought of so far involves storing
 		// all the tunnels in a mutexed map and retrieving them from a single HTTP server, same as the
 		// boringproxy server does.
-		go httpServer.Serve(tlsListener)
+		go func() {
+			err := httpServer.Serve(tlsListener)
+			if errors.Is(err, http.ErrServerClosed) {
+				err = nil
+			}
+			serveErr <- err
+		}()
 
 	} else {
 
@@ -344,13 +526,8 @@ func (c *Client) BoreTunnel(ctx context.Context, tunnel Tunnel) error {
 			for {
 				conn, err := listener.Accept()
 				if err != nil {
-					// TODO: Currently assuming an error means the
-					// tunnel was manually deleted, but there
-					// could be other errors that we should be
-					// attempting to recover from rather than
-					// breaking.
-					break
-					//continue
+					serveErr <- err
+					return
 				}
 
 				var useTls bool
@@ -365,19 +542,79 @@ func (c *Client) BoreTunnel(ctx context.Context, tunnel Tunnel) error {
 		}()
 	}
 
-	if tunnel.TlsTermination != "passthrough" {
-		// TODO: There's still quite a bit of duplication with what the server does. Could we
-		// encapsulate it into a type?
-		err = c.certConfig.ManageSync(ctx, []string{tunnel.Domain})
-		if err != nil {
-			log.Println("CertMagic error at startup")
-			log.Println(err)
+	select {
+	case <-ctx.Done():
+		return nil
+	case err := <-serveErr:
+		if err == nil {
+			return errors.New("tunnel listener closed unexpectedly")
 		}
+		return err
+	}
+}
+
+// requestTunnelCleanup asks the server to terminate an orphaned sshd
+// listener holding this tunnel's port, if one exists.
+func (c *Client) requestTunnelCleanup(ctx context.Context, tunnel Tunnel) {
+	reqCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+
+	cleanupUrl := fmt.Sprintf("https://%s/api/tunnels/cleanup?domain=%s", c.server, url.QueryEscape(tunnel.Domain))
+
+	req, err := http.NewRequestWithContext(reqCtx, "POST", cleanupUrl, nil)
+	if err != nil {
+		return
+	}
+	if len(c.token) > 0 {
+		req.Header.Add("Authorization", "bearer "+c.token)
 	}
 
-	<-ctx.Done()
+	resp, err := c.httpClient.Do(req)
+	if err != nil {
+		log.Printf("Failed to request orphaned listener cleanup for %s: %v", tunnel.Domain, err)
+		return
+	}
+	defer resp.Body.Close()
 
-	return nil
+	body, _ := io.ReadAll(io.LimitReader(resp.Body, 1024))
+	if resp.StatusCode == 200 {
+		log.Printf("Tunnel %s listener cleanup: %s", tunnel.Domain, strings.TrimSpace(string(body)))
+	} else {
+		log.Printf("Failed to request orphaned listener cleanup for %s: HTTP %d %s", tunnel.Domain, resp.StatusCode, strings.TrimSpace(string(body)))
+	}
+}
+
+func (c *Client) sshKeepAlive(ctx context.Context, client *ssh.Client, domain string) {
+	ticker := time.NewTicker(sshKeepAliveInterval)
+	defer ticker.Stop()
+
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			done := make(chan error, 1)
+			go func() {
+				_, _, err := client.SendRequest("keepalive@openssh.com", true, nil)
+				done <- err
+			}()
+
+			select {
+			case err := <-done:
+				if err != nil {
+					log.Printf("SSH keepalive failed for tunnel %s: %v", domain, err)
+					client.Close()
+					return
+				}
+			case <-time.After(sshKeepAliveTimeout):
+				log.Printf("SSH keepalive timed out for tunnel %s", domain)
+				client.Close()
+				return
+			case <-ctx.Done():
+				return
+			}
+		}
+	}
 }
 
 func printJson(data interface{}) {
