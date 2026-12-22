@@ -28,8 +28,9 @@ type TokenData struct {
 }
 
 type User struct {
-	IsAdmin bool                `json:"is_admin"`
-	Clients map[string]DbClient `json:"clients"`
+	IsAdmin           bool                `json:"is_admin"`
+	VerificationToken string              `json:"verification_token,omitempty"`
+	Clients           map[string]DbClient `json:"clients"`
 }
 
 type DbClient struct {
@@ -277,7 +278,11 @@ func (d *Database) DeleteTunnel(domain string) {
 }
 
 func cloneUser(user User) User {
-	cloned := User{IsAdmin: user.IsAdmin, Clients: make(map[string]DbClient, len(user.Clients))}
+	cloned := User{
+		IsAdmin:           user.IsAdmin,
+		VerificationToken: user.VerificationToken,
+		Clients:           make(map[string]DbClient, len(user.Clients)),
+	}
 	for k, v := range user.Clients {
 		cloned.Clients[k] = v
 	}
@@ -353,6 +358,28 @@ func (d *Database) DeleteClient(ownerId, clientId string) error {
 	return nil
 }
 
+func (d *Database) EnsureVerificationToken(username string) (string, error) {
+	d.mutex.Lock()
+	defer d.mutex.Unlock()
+
+	user, exists := d.Users[username]
+	if !exists {
+		return "", errors.New("User doesn't exist")
+	}
+
+	if user.VerificationToken == "" {
+		token, err := genRandomCode(32)
+		if err != nil {
+			return "", errors.New("Could not generate verification token")
+		}
+		user.VerificationToken = token
+		d.Users[username] = user
+		d.persist()
+	}
+
+	return user.VerificationToken, nil
+}
+
 func (d *Database) AddUser(username string, isAdmin bool) error {
 	d.mutex.Lock()
 	defer d.mutex.Unlock()
@@ -363,9 +390,15 @@ func (d *Database) AddUser(username string, isAdmin bool) error {
 		return errors.New("User exists")
 	}
 
+	verificationToken, err := genRandomCode(32)
+	if err != nil {
+		return errors.New("Could not generate verification token")
+	}
+
 	d.Users[username] = User{
-		IsAdmin: isAdmin,
-		Clients: make(map[string]DbClient),
+		IsAdmin:           isAdmin,
+		VerificationToken: verificationToken,
+		Clients:           make(map[string]DbClient),
 	}
 
 	d.persist()

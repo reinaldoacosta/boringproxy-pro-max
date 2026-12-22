@@ -175,16 +175,34 @@ func (h *WebUiHandler) handleWebUiRequest(w http.ResponseWriter, r *http.Request
 			users[tokenData.Owner] = user
 		}
 
+		verificationToken, err := h.db.EnsureVerificationToken(tokenData.Owner)
+		if err != nil {
+			w.WriteHeader(500)
+			h.alertDialog(w, r, err.Error(), "/tunnels")
+			return
+		}
+
+		verificationRecordName := domainVerificationRecordPrefix + "<your-domain>"
+		if domain != "" {
+			verificationRecordName = domainVerificationRecordName(domain)
+		}
+
 		templateData := struct {
-			Domain string
-			UserId string
-			User   User
-			Users  map[string]User
+			Domain                 string
+			UserId                 string
+			User                   User
+			Users                  map[string]User
+			VerificationToken      string
+			VerificationRecordName string
+			VerificationValue      string
 		}{
-			Domain: domain,
-			UserId: tokenData.Owner,
-			User:   user,
-			Users:  users,
+			Domain:                 domain,
+			UserId:                 tokenData.Owner,
+			User:                   user,
+			Users:                  users,
+			VerificationToken:      verificationToken,
+			VerificationRecordName: verificationRecordName,
+			VerificationValue:      domainVerificationValue(verificationToken),
 		}
 
 		err = h.tmpl.ExecuteTemplate(w, "edit_tunnel.tmpl", templateData)

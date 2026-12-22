@@ -139,6 +139,17 @@ func (m *TunnelManager) RequestCreateTunnel(tunReq Tunnel) (Tunnel, error) {
 		return Tunnel{}, errors.New("Invalid tunnel port")
 	}
 
+	verificationToken, err := m.db.EnsureVerificationToken(tunReq.Owner)
+	if err != nil {
+		return Tunnel{}, errors.New("Invalid owner")
+	}
+	verifyCtx, cancelVerify := context.WithTimeout(context.Background(), 10*time.Second)
+	err = verifyDomainOwnership(verifyCtx, tunReq.Domain, verificationToken)
+	cancelVerify()
+	if err != nil {
+		return Tunnel{}, err
+	}
+
 	if err := m.checkTunnelConflict(tunReq); err != nil {
 		return Tunnel{}, err
 	}
