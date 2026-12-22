@@ -215,6 +215,7 @@ func Listen() {
 	}
 	go p.serveTunnelSessions(context.Background(), quicTransport)
 	log.Printf("Tunnel session listener ready on UDP :%d", *tunnelPort)
+	log.Printf("TCP/TLS tunnel transport ready on TCP :%d (ALPN %s)", *httpsPort, tunnelALPN)
 
 	tlsConfig := &tls.Config{
 		GetCertificate: certConfig.GetCertificate,

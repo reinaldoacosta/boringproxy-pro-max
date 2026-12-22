@@ -4,9 +4,11 @@ go 1.26.0
 
 require (
 	github.com/caddyserver/certmagic v0.15.2
+	github.com/hashicorp/yamux v0.1.2
 	github.com/mdp/qrterminal/v3 v3.0.0
 	github.com/quic-go/quic-go v0.67.0
 	github.com/skip2/go-qrcode v0.0.0-20200617195104-da1b6568686e
+	golang.org/x/net v0.64.0
 )
 
 require (
@@ -19,7 +21,6 @@ require (
 	go.uber.org/multierr v1.6.0 // indirect
 	go.uber.org/zap v1.17.0 // indirect
 	golang.org/x/crypto v0.60.0 // indirect
-	golang.org/x/net v0.64.0 // indirect
 	golang.org/x/sys v0.50.0 // indirect
 	golang.org/x/text v0.44.0 // indirect
 	rsc.io/qr v0.2.0 // indirect

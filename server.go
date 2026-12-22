@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"crypto/tls"
 	"errors"
 	"fmt"
 	"net"
@@ -87,6 +88,13 @@ func (p *Server) handleConnection(clientConn net.Conn, certConfig *certmagic.Con
 
 	passConn := NewProxyConn(clientConn, clientReader)
 
+	// Connectors using a TCP/TLS transport (for example through Tor/SOCKS5)
+	// negotiate the same tunnel ALPN on the HTTPS TCP port.
+	if hasALPN(clientHello.SupportedProtos, tunnelALPN) {
+		p.serveTCPTunnelConnection(passConn, certConfig)
+		return
+	}
+
 	routes := p.db.RouteSnapshot()
 	tunnel, exists := routes.Tunnels[clientHello.ServerName]
 
@@ -100,6 +108,44 @@ func (p *Server) handleConnection(clientConn net.Conn, certConfig *certmagic.Con
 	}
 
 	p.httpListener.PassConn(passConn)
+}
+
+func (p *Server) serveTCPTunnelConnection(conn net.Conn, certConfig *certmagic.Config) {
+	tlsConfig := &tls.Config{
+		GetCertificate: certConfig.GetCertificate,
+		NextProtos:     []string{tunnelALPN},
+		MinVersion:     tls.VersionTLS13,
+	}
+	tlsConn := tls.Server(conn, tlsConfig)
+	_ = tlsConn.SetDeadline(time.Now().Add(tcpTunnelHandshakeTimeout))
+	ctx, cancel := context.WithTimeout(context.Background(), tcpTunnelHandshakeTimeout)
+	err := tlsConn.HandshakeContext(ctx)
+	cancel()
+	if err != nil {
+		if p.metrics != nil {
+			p.metrics.TLSHandshakeErrors.Add(1)
+		}
+		_ = tlsConn.Close()
+		return
+	}
+	_ = tlsConn.SetDeadline(time.Time{})
+	p.serveTCPTunnelTLS(tlsConn)
+}
+
+func (p *Server) serveTCPTunnelTLS(tlsConn *tls.Conn) {
+	if proto := tlsConn.ConnectionState().NegotiatedProtocol; proto != tunnelALPN {
+		_ = tlsConn.Close()
+		return
+	}
+	session, err := newTCPMultiplexedSession(tlsConn, true)
+	if err != nil {
+		if p.metrics != nil {
+			p.metrics.TLSHandshakeErrors.Add(1)
+		}
+		_ = tlsConn.Close()
+		return
+	}
+	p.handleIncomingSession(context.Background(), session)
 }
 
 func (p *Server) serveRawStream(conn net.Conn, tunnel Tunnel) {

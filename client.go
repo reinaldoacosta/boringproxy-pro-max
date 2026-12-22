@@ -32,6 +32,10 @@ type Client struct {
 	server       string
 	serverHost   string
 	tunnelPort   int
+	httpsPort    int
+	transport    string
+	connectAddr  string
+	dialContext  func(ctx context.Context, network, addr string) (net.Conn, error)
 	token        string
 	clientName   string
 	user         string
@@ -55,6 +59,9 @@ type ClientConfig struct {
 	PollInterval int    `json:"pollInterval,omitempty"`
 	TunnelPort   int    `json:"tunnelPort,omitempty"`
 	Connections  int    `json:"connections,omitempty"`
+	Transport    string `json:"transport,omitempty"`
+	Socks5Proxy  string `json:"socks5Proxy,omitempty"`
+	ConnectAddr  string `json:"connectAddr,omitempty"`
 }
 
 func NewClient(config *ClientConfig) (*Client, error) {
@@ -80,18 +87,29 @@ func NewClient(config *ClientConfig) (*Client, error) {
 	}
 
 	serverHost, tunnelPort := serverHostAndPort(server, config.TunnelPort)
+	httpsPort := serverHTTPSPort(server)
+	transportMode, err := normalizeClientTransport(config.Transport, config.Socks5Proxy)
+	if err != nil {
+		return nil, err
+	}
+
+	baseDialer := &net.Dialer{
+		Timeout:   10 * time.Second,
+		KeepAlive: 30 * time.Second,
+	}
+	dialContext, err := newClientDialContext(config.Socks5Proxy, config.ConnectAddr, baseDialer)
+	if err != nil {
+		return nil, err
+	}
 
 	connections := config.Connections
 	if connections <= 0 {
 		connections = defaultTunnelConnections
 	}
 
-	transport := &http.Transport{
-		Proxy: http.ProxyFromEnvironment,
-		DialContext: (&net.Dialer{
-			Timeout:   10 * time.Second,
-			KeepAlive: 30 * time.Second,
-		}).DialContext,
+	httpTransport := &http.Transport{
+		Proxy:                 http.ProxyFromEnvironment,
+		DialContext:           baseDialer.DialContext,
 		ForceAttemptHTTP2:     true,
 		MaxIdleConns:          16,
 		MaxIdleConnsPerHost:   4,
@@ -100,9 +118,13 @@ func NewClient(config *ClientConfig) (*Client, error) {
 		ExpectContinueTimeout: 1 * time.Second,
 		ResponseHeaderTimeout: 30 * time.Second,
 	}
+	if strings.TrimSpace(config.Socks5Proxy) != "" || strings.TrimSpace(config.ConnectAddr) != "" {
+		httpTransport.Proxy = nil
+		httpTransport.DialContext = dialContext
+	}
 
 	httpClient := &http.Client{
-		Transport: transport,
+		Transport: httpTransport,
 		// Don't follow redirects
 		CheckRedirect: func(req *http.Request, via []*http.Request) error {
 			return http.ErrUseLastResponse
@@ -114,6 +136,10 @@ func NewClient(config *ClientConfig) (*Client, error) {
 		server:       server,
 		serverHost:   serverHost,
 		tunnelPort:   tunnelPort,
+		httpsPort:    httpsPort,
+		transport:    transportMode,
+		connectAddr:  strings.TrimSpace(config.ConnectAddr),
+		dialContext:  dialContext,
 		token:        config.Token,
 		clientName:   config.ClientName,
 		user:         config.User,
@@ -153,6 +179,27 @@ func defaultDialSession(ctx context.Context, addr string, tlsConfig *tls.Config,
 		Addr:       addr,
 		TLSConfig:  tlsConfig,
 		QUICConfig: quicConfig,
+	}
+	return dialer.DialSession(ctx)
+}
+
+func (c *Client) defaultTCPDialSession(ctx context.Context, addr string, tlsConfig *tls.Config) (MultiplexedSession, error) {
+	if c.connectAddr != "" {
+		var err error
+		addr, err = applyConnectOverride(addr, c.connectAddr)
+		if err != nil {
+			return nil, err
+		}
+	}
+	dialContext := c.dialContext
+	if dialContext == nil {
+		nd := &net.Dialer{Timeout: 10 * time.Second, KeepAlive: 30 * time.Second}
+		dialContext = nd.DialContext
+	}
+	dialer := &TCPDialer{
+		Addr:        addr,
+		TLSConfig:   tlsConfig,
+		DialContext: dialContext,
 	}
 	return dialer.DialSession(ctx)
 }
@@ -420,12 +467,6 @@ func (c *Client) runStreamSession(ctx context.Context) error {
 	if host == "" {
 		host, _ = serverHostAndPort(c.server, c.tunnelPort)
 	}
-	port := c.tunnelPort
-	if port == 0 {
-		port = defaultTunnelPort
-	}
-	addr := net.JoinHostPort(host, strconv.Itoa(port))
-
 	tlsConfig := c.tlsConfig
 	if tlsConfig == nil {
 		tlsConfig = &tls.Config{
@@ -434,12 +475,36 @@ func (c *Client) runStreamSession(ctx context.Context) error {
 			MinVersion: tls.VersionTLS13,
 		}
 	}
-	dial := c.dialSession
-	if dial == nil {
-		dial = defaultDialSession
-	}
 
-	session, err := dial(ctx, addr, tlsConfig, defaultQUICConfig())
+	var (
+		session MultiplexedSession
+		err     error
+	)
+	if c.transport == "tcp" {
+		port := c.httpsPort
+		if port == 0 {
+			port = 443
+		}
+		addr := net.JoinHostPort(host, strconv.Itoa(port))
+		session, err = c.defaultTCPDialSession(ctx, addr, tlsConfig)
+	} else {
+		port := c.tunnelPort
+		if port == 0 {
+			port = defaultTunnelPort
+		}
+		addr := net.JoinHostPort(host, strconv.Itoa(port))
+		if c.connectAddr != "" {
+			addr, err = applyConnectOverride(addr, c.connectAddr)
+			if err != nil {
+				return err
+			}
+		}
+		dial := c.dialSession
+		if dial == nil {
+			dial = defaultDialSession
+		}
+		session, err = dial(ctx, addr, tlsConfig, defaultQUICConfig())
+	}
 	if err != nil {
 		return err
 	}

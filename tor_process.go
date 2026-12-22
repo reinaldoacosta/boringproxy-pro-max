@@ -1,0 +1,329 @@
+package main
+
+import (
+	"bufio"
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"log"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"regexp"
+	"strconv"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"github.com/boringproxy/boringproxy/internal/torbin"
+)
+
+const (
+	defaultTorBootstrapTimeout = 3 * time.Minute
+	torShutdownGracePeriod     = 5 * time.Second
+	torRecentLogLines          = 30
+)
+
+var (
+	torSocksPortPattern = regexp.MustCompile(`Socks listener listening on port ([0-9]+)`)
+	torBootstrapPattern = regexp.MustCompile(`Bootstrapped ([0-9]+)% \(([^)]*)\)`)
+	torLogLevelPattern  = regexp.MustCompile(`\[(warn|err)\] (.+)$`)
+)
+
+// TorOptions configures a managed Tor process. The zero value uses the
+// embedded official Tor binary and a persistent per-user data directory.
+type TorOptions struct {
+	// BinaryPath overrides the embedded tor binary (used by tests or custom
+	// builds). When set, LibDir is used as LD_LIBRARY_PATH if non-empty.
+	BinaryPath string
+	LibDir     string
+	// DataDir is Tor's persistent DataDirectory. Empty selects a per-user
+	// cache directory so cached consensus makes future bootstraps faster.
+	DataDir string
+	// BootstrapTimeout bounds the wait for Tor to report Bootstrapped 100%.
+	BootstrapTimeout time.Duration
+	// Logf receives bootstrap progress and Tor warnings. Defaults to log.Printf.
+	Logf func(format string, args ...any)
+}
+
+// TorProcess is a running, bootstrapped Tor client owned by this process.
+type TorProcess struct {
+	// SocksAddr is the loopback SOCKS5 listener address chosen by Tor.
+	SocksAddr string
+
+	runtimeDir string
+	cmd        *exec.Cmd
+	done       chan struct{}
+	readDone   chan struct{}
+	closing    atomic.Bool
+	waitErr    error
+
+	closeOnce sync.Once
+	closeErr  error
+
+	linesMu sync.Mutex
+	lines   []string
+}
+
+// StartTor starts a private Tor client process and waits until it has
+// bootstrapped a circuit and opened its loopback SOCKS5 listener.
+func StartTor(ctx context.Context, opts TorOptions) (*TorProcess, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if opts.Logf == nil {
+		opts.Logf = log.Printf
+	}
+	if opts.BootstrapTimeout <= 0 {
+		opts.BootstrapTimeout = defaultTorBootstrapTimeout
+	}
+
+	runtimeDir, err := os.MkdirTemp("", "boringproxy-tor-")
+	if err != nil {
+		return nil, fmt.Errorf("creating Tor runtime directory: %w", err)
+	}
+	cleanup := func() { _ = os.RemoveAll(runtimeDir) }
+
+	binaryPath := opts.BinaryPath
+	libDir := opts.LibDir
+	if binaryPath == "" {
+		if !torbin.Available() {
+			cleanup()
+			return nil, errors.New("embedded Tor is only available on linux/amd64; use -socks5 with an external SOCKS5 proxy")
+		}
+		if err := torbin.Extract(runtimeDir); err != nil {
+			cleanup()
+			return nil, err
+		}
+		binaryPath = filepath.Join(runtimeDir, "tor")
+		libDir = runtimeDir
+	}
+
+	dataDir := opts.DataDir
+	if dataDir == "" {
+		dataDir, err = defaultTorDataDir()
+		if err != nil {
+			cleanup()
+			return nil, err
+		}
+	}
+	if err := os.MkdirAll(dataDir, 0o700); err != nil {
+		cleanup()
+		return nil, fmt.Errorf("creating Tor data directory %q: %w", dataDir, err)
+	}
+	if err := os.Chmod(dataDir, 0o700); err != nil {
+		cleanup()
+		return nil, fmt.Errorf("securing Tor data directory %q: %w", dataDir, err)
+	}
+
+	torrcPath := filepath.Join(runtimeDir, "torrc")
+	defaultsPath := filepath.Join(runtimeDir, "torrc-defaults")
+	if err := os.WriteFile(torrcPath, []byte(buildTorTorrc(dataDir)), 0o600); err != nil {
+		cleanup()
+		return nil, fmt.Errorf("writing Tor configuration: %w", err)
+	}
+	if err := os.WriteFile(defaultsPath, nil, 0o600); err != nil {
+		cleanup()
+		return nil, fmt.Errorf("writing Tor defaults configuration: %w", err)
+	}
+
+	pr, pw := io.Pipe()
+	cmd := exec.Command(binaryPath, "-f", torrcPath, "--defaults-torrc", defaultsPath)
+	cmd.Dir = runtimeDir
+	cmd.Stdout = pw
+	cmd.Stderr = pw
+	cmd.Env = torProcessEnv(os.Environ(), libDir)
+
+	proc := &TorProcess{
+		runtimeDir: runtimeDir,
+		cmd:        cmd,
+		done:       make(chan struct{}),
+		readDone:   make(chan struct{}),
+	}
+
+	if err := cmd.Start(); err != nil {
+		_ = pw.Close()
+		_ = pr.Close()
+		cleanup()
+		return nil, fmt.Errorf("starting Tor: %w", err)
+	}
+
+	readyCh := make(chan struct{})
+	go proc.scanLogs(pr, opts.Logf, readyCh)
+	go func() {
+		err := cmd.Wait()
+		_ = pw.Close()
+		proc.waitErr = err
+		close(proc.done)
+	}()
+
+	timer := time.NewTimer(opts.BootstrapTimeout)
+	defer timer.Stop()
+
+	select {
+	case <-readyCh:
+		return proc, nil
+	case <-proc.done:
+		_ = proc.Close()
+		return nil, fmt.Errorf("Tor exited before bootstrap: %v%s", proc.Err(), formatTorLogSuffix(proc.recentLines(5)))
+	case <-timer.C:
+		_ = proc.Close()
+		return nil, fmt.Errorf("Tor did not bootstrap within %s%s", opts.BootstrapTimeout, formatTorLogSuffix(proc.recentLines(5)))
+	case <-ctx.Done():
+		_ = proc.Close()
+		return nil, fmt.Errorf("starting Tor: %w", ctx.Err())
+	}
+}
+
+func buildTorTorrc(dataDir string) string {
+	return strings.Join([]string{
+		"# Generated by boringproxy; temporary configuration for a private client.",
+		"DataDirectory " + strconv.Quote(dataDir),
+		"SocksPort 127.0.0.1:auto",
+		"ClientOnly 1",
+		"SafeLogging 1",
+		"Log notice stdout",
+		"",
+	}, "\n")
+}
+
+func torProcessEnv(environ []string, libDir string) []string {
+	if libDir == "" {
+		return environ
+	}
+	result := make([]string, 0, len(environ)+1)
+	existing := ""
+	for _, kv := range environ {
+		if strings.HasPrefix(kv, "LD_LIBRARY_PATH=") {
+			existing = strings.TrimPrefix(kv, "LD_LIBRARY_PATH=")
+			continue
+		}
+		result = append(result, kv)
+	}
+	ldPath := libDir
+	if existing != "" {
+		ldPath = libDir + string(os.PathListSeparator) + existing
+	}
+	return append(result, "LD_LIBRARY_PATH="+ldPath)
+}
+
+func defaultTorDataDir() (string, error) {
+	cacheDir, err := os.UserCacheDir()
+	if err != nil {
+		return "", fmt.Errorf("resolving user cache directory for Tor data: %w", err)
+	}
+	if strings.TrimSpace(cacheDir) == "" {
+		return "", errors.New("resolving user cache directory for Tor data: empty path")
+	}
+	return filepath.Join(cacheDir, "boringproxy", "tor", "data"), nil
+}
+
+func (t *TorProcess) scanLogs(r io.ReadCloser, logf func(string, ...any), readyCh chan struct{}) {
+	defer close(t.readDone)
+	defer func() { _ = r.Close() }()
+
+	scanner := bufio.NewScanner(r)
+	scanner.Buffer(make([]byte, 4096), 256*1024)
+
+	socksPort := 0
+	lastPct := -1
+	ready := false
+	for scanner.Scan() {
+		line := strings.TrimRight(scanner.Text(), "\r")
+		if line == "" {
+			continue
+		}
+		t.recordLine(line)
+
+		if m := torLogLevelPattern.FindStringSubmatch(line); len(m) == 3 {
+			logf("Tor [%s]: %s", m[1], m[2])
+		}
+		if m := torBootstrapPattern.FindStringSubmatch(line); len(m) == 3 {
+			if pct, err := strconv.Atoi(m[1]); err == nil && pct > lastPct {
+				lastPct = pct
+				logf("Tor: bootstrapped %d%% (%s)", pct, m[2])
+			}
+		}
+		if m := torSocksPortPattern.FindStringSubmatch(line); len(m) == 2 {
+			if port, err := strconv.Atoi(m[1]); err == nil && port > 0 && port <= 65535 {
+				socksPort = port
+			}
+		}
+		if socksPort > 0 && lastPct >= 100 && !ready {
+			t.SocksAddr = fmt.Sprintf("127.0.0.1:%d", socksPort)
+			ready = true
+			close(readyCh)
+		}
+	}
+	if err := scanner.Err(); err != nil && !errors.Is(err, os.ErrClosed) {
+		logf("Tor: reading log output: %v", err)
+	}
+}
+
+func (t *TorProcess) recordLine(line string) {
+	t.linesMu.Lock()
+	defer t.linesMu.Unlock()
+	t.lines = append(t.lines, line)
+	if len(t.lines) > torRecentLogLines {
+		t.lines = append([]string(nil), t.lines[len(t.lines)-torRecentLogLines:]...)
+	}
+}
+
+func (t *TorProcess) recentLines(n int) []string {
+	t.linesMu.Lock()
+	defer t.linesMu.Unlock()
+	if n <= 0 || len(t.lines) == 0 {
+		return nil
+	}
+	if n > len(t.lines) {
+		n = len(t.lines)
+	}
+	return append([]string(nil), t.lines[len(t.lines)-n:]...)
+}
+
+func formatTorLogSuffix(lines []string) string {
+	if len(lines) == 0 {
+		return ""
+	}
+	return " (last Tor log: " + strings.Join(lines, " | ") + ")"
+}
+
+// Done is closed when the Tor process exits.
+func (t *TorProcess) Done() <-chan struct{} { return t.done }
+
+// Err returns the process exit error. Call only after Done is closed.
+func (t *TorProcess) Err() error { return t.waitErr }
+
+func (t *TorProcess) isClosing() bool { return t.closing.Load() }
+
+// Close asks Tor to exit, kills it if it does not stop promptly, and removes
+// the temporary runtime directory. It is safe to call more than once.
+func (t *TorProcess) Close() error {
+	t.closeOnce.Do(func() {
+		t.closing.Store(true)
+		if t.cmd != nil && t.cmd.Process != nil {
+			select {
+			case <-t.done:
+			default:
+				_ = terminateProcess(t.cmd.Process)
+				select {
+				case <-t.done:
+				case <-time.After(torShutdownGracePeriod):
+					_ = t.cmd.Process.Kill()
+					<-t.done
+				}
+			}
+		}
+		if t.readDone != nil {
+			<-t.readDone
+		}
+		if t.runtimeDir != "" {
+			if err := os.RemoveAll(t.runtimeDir); err != nil {
+				t.closeErr = fmt.Errorf("removing Tor runtime directory: %w", err)
+			}
+		}
+	})
+	return t.closeErr
+}
