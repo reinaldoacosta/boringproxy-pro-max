@@ -122,7 +122,7 @@ func (m *TunnelManager) checkTunnelConflict(tunReq Tunnel) error {
 	return nil
 }
 
-func (m *TunnelManager) RequestCreateTunnel(tunReq Tunnel) (Tunnel, error) {
+func (m *TunnelManager) RequestCreateTunnel(tunReq Tunnel, bypassVerification bool) (Tunnel, error) {
 
 	if tunReq.Domain == "" {
 		return Tunnel{}, errors.New("Domain required")
@@ -139,15 +139,21 @@ func (m *TunnelManager) RequestCreateTunnel(tunReq Tunnel) (Tunnel, error) {
 		return Tunnel{}, errors.New("Invalid tunnel port")
 	}
 
-	verificationToken, err := m.db.EnsureVerificationToken(tunReq.Owner)
-	if err != nil {
-		return Tunnel{}, errors.New("Invalid owner")
-	}
-	verifyCtx, cancelVerify := context.WithTimeout(context.Background(), 10*time.Second)
-	err = verifyDomainOwnership(verifyCtx, tunReq.Domain, verificationToken)
-	cancelVerify()
-	if err != nil {
-		return Tunnel{}, err
+	if bypassVerification {
+		if _, exists := m.db.GetUser(tunReq.Owner); !exists {
+			return Tunnel{}, errors.New("Invalid owner")
+		}
+	} else {
+		verificationToken, err := m.db.EnsureVerificationToken(tunReq.Owner)
+		if err != nil {
+			return Tunnel{}, errors.New("Invalid owner")
+		}
+		verifyCtx, cancelVerify := context.WithTimeout(context.Background(), 10*time.Second)
+		err = verifyDomainOwnership(verifyCtx, tunReq.Domain, verificationToken)
+		cancelVerify()
+		if err != nil {
+			return Tunnel{}, err
+		}
 	}
 
 	if err := m.checkTunnelConflict(tunReq); err != nil {

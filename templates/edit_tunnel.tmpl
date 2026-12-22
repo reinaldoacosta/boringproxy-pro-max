@@ -1,6 +1,11 @@
 {{ template "header.tmpl" . }}
 <div class='tunnel-adder'>
   <h1>Add Tunnel</h1>
+  {{ if .User.IsAdmin }}
+  <div class='input verification-instructions'>
+    <p><strong>Admin account:</strong> domain ownership verification is bypassed for administrators. No DNS TXT record is required to add a tunnel.</p>
+  </div>
+  {{ else }}
   <div class='input verification-instructions'>
     <p><strong>Domain ownership verification</strong></p>
     <p>
@@ -16,6 +21,7 @@ Value: {{.VerificationValue}}</pre>
       minutes to propagate before the tunnel can be created.
     </p>
   </div>
+  {{ end }}
   <form action="/tunnels" method="POST">
      <div class='input'>
        <p>

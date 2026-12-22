@@ -519,7 +519,7 @@ func (a *Api) CreateTunnel(tokenData TokenData, params url.Values) (*Tunnel, err
 		ServerPort:       sshServerPort,
 	}
 
-	tunnel, err := a.tunMan.RequestCreateTunnel(request)
+	tunnel, err := a.tunMan.RequestCreateTunnel(request, callerIsAdmin)
 	if err != nil {
 		return nil, err
 	}
