@@ -1,4 +1,4 @@
-FROM golang:1.17-alpine3.15 as builder
+FROM golang:1.26-alpine as builder
 LABEL boringproxy=builder
 
 ARG VERSION
@@ -23,7 +23,7 @@ RUN CGO_ENABLED=0 GOOS=${GOOS} GOARCH=${GOARCH} \
 	-o boringproxy .
 
 FROM scratch
-EXPOSE 80 443
+EXPOSE 80/tcp 443/tcp 443/udp
 WORKDIR /storage
 
 COPY --from=builder /build/boringproxy /

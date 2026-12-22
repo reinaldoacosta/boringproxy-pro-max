@@ -74,10 +74,28 @@ sudo setcap cap_net_bind_service=+ep boringproxy
 ./boringproxy server
 ```
 
+The server terminates TLS on TCP 80/443 and accepts outbound connector sessions over QUIC on UDP port 443 by default. The public HTTPS edge supports HTTP/2 over TCP and HTTP/3 over UDP on the HTTPS port (sharing the tunnel UDP listener when `-tunnel-port` matches `-https-port`). Use `-tunnel-port` to change the QUIC tunnel port and make sure the UDP port is open in your firewall.
+
 ## Client
 
 ```bash
 ./boringproxy client -server bpdemo.brng.pro -token fKFIjefKDFLEFijKDFJKELJF -client-name demo-client -user demo-user
+```
+
+The client connects outbound over QUIC; no SSH server or inbound ports are required. Use `-tunnel-port` if the server uses a non-default QUIC port, and `-connections` (default 2) to open multiple parallel multiplexed connections to the server. Multiple client processes/replicas using the same `-client-name` are supported; the server distributes new streams across their sessions.
+
+## Observability and load testing
+
+Admin tokens can read Prometheus-formatted counters from `https://<admin-domain>/api/metrics`:
+
+```bash
+curl -H "Authorization: bearer <admin-token>" https://bpdemo.brng.pro/api/metrics
+```
+
+A small HTTP load generator is included:
+
+```bash
+go run ./scripts/loadtest -url https://app.example.com/ -concurrency 256 -duration 30s
 ```
 
 [0]: https://forum.indiebits.io

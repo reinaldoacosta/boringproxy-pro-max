@@ -90,7 +90,12 @@ func NewProxyConn(conn net.Conn, reader io.Reader) *ProxyConn {
 		reader,
 	}
 }
-func (c ProxyConn) CloseWrite() error           { return c.conn.(*net.TCPConn).CloseWrite() }
+func (c ProxyConn) CloseWrite() error {
+	if tcpConn, ok := c.conn.(*net.TCPConn); ok {
+		return tcpConn.CloseWrite()
+	}
+	return nil
+}
 func (c ProxyConn) Read(p []byte) (int, error)  { return c.reader.Read(p) }
 func (c ProxyConn) Write(p []byte) (int, error) { return c.conn.Write(p) }
 

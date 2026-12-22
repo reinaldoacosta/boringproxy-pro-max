@@ -5,21 +5,27 @@ import (
 	"errors"
 	"io/ioutil"
 	"log"
+	"path/filepath"
+	"strings"
 	"sync"
+	"sync/atomic"
 
 	"github.com/takingnames/namedrop-go"
 )
 
-var DBFolderPath string
-
 type Database struct {
-	AdminDomain string                         `json:"admin_domain"`
-	Tokens      map[string]TokenData           `json:"tokens"`
-	Tunnels     map[string]Tunnel              `json:"tunnels"`
-	Users       map[string]User                `json:"users"`
-	dnsRequests map[string]namedrop.DNSRequest `json:"dns_requests"`
+	AdminDomain string               `json:"admin_domain"`
+	Tokens      map[string]TokenData `json:"tokens"`
+	Tunnels     map[string]Tunnel    `json:"tunnels"`
+	Users       map[string]User      `json:"users"`
+	dnsRequests map[string]namedrop.DNSRequest
 	mutex       *sync.RWMutex
+	folderPath  string
 	persistCh   chan struct{}
+	persistDone chan struct{}
+	closeCh     chan struct{}
+	closeOnce   sync.Once
+	routeSnap   atomic.Value // *routeSnapshot
 }
 
 type TokenData struct {
@@ -44,33 +50,84 @@ type DNSRecord struct {
 }
 
 type Tunnel struct {
-	Domain           string `json:"domain"`
-	ServerAddress    string `json:"server_address"`
-	ServerPort       int    `json:"server_port"`
-	ServerPublicKey  string `json:"server_public_key"`
-	Username         string `json:"username"`
-	TunnelPort       int    `json:"tunnel_port"`
-	TunnelPrivateKey string `json:"tunnel_private_key"`
-	ClientAddress    string `json:"client_address"`
-	ClientPort       int    `json:"client_port"`
-	AllowExternalTcp bool   `json:"allow_external_tcp"`
-	TlsTermination   string `json:"tls_termination"`
+	Domain         string `json:"domain"`
+	ClientAddress  string `json:"client_address"`
+	ClientPort     int    `json:"client_port"`
+	TlsTermination string `json:"tls_termination"`
 
-	// TODO: These are not used by clients and possibly shouldn't be
-	// returned in API calls.
 	Owner        string `json:"owner"`
 	ClientName   string `json:"client_name"`
 	AuthUsername string `json:"auth_username"`
 	AuthPassword string `json:"auth_password"`
 }
 
+// canonicalTLSTermination maps the retired client-side TLS termination modes to
+// their server-side equivalents. Only server and passthrough modes remain.
+func canonicalTLSTermination(mode string) (string, bool) {
+	switch strings.ToLower(strings.TrimSpace(mode)) {
+	case "server", "client":
+		return "server", true
+	case "server-tls", "client-tls":
+		return "server-tls", true
+	case "passthrough":
+		return "passthrough", true
+	default:
+		return "", false
+	}
+}
+
+func normalizeTunnel(tun Tunnel) Tunnel {
+	if mode, ok := canonicalTLSTermination(tun.TlsTermination); ok {
+		tun.TlsTermination = mode
+	} else {
+		tun.TlsTermination = "server"
+	}
+	if tun.ClientAddress == "" {
+		tun.ClientAddress = "127.0.0.1"
+	}
+	return tun
+}
+
+type routeSnapshot struct {
+	AdminDomain string
+	Tunnels     map[string]Tunnel
+}
+
+func (d *Database) publishRouteSnapshotLocked() {
+	tunnels := make(map[string]Tunnel, len(d.Tunnels))
+	for domain, tun := range d.Tunnels {
+		tunnels[domain] = normalizeTunnel(tun)
+	}
+	d.routeSnap.Store(&routeSnapshot{
+		AdminDomain: d.AdminDomain,
+		Tunnels:     tunnels,
+	})
+}
+
+// RouteSnapshot returns an immutable routing table suitable for hot-path reads
+// without taking a lock.
+func (d *Database) RouteSnapshot() *routeSnapshot {
+	if snap, ok := d.routeSnap.Load().(*routeSnapshot); ok && snap != nil {
+		return snap
+	}
+	if d.mutex == nil {
+		return &routeSnapshot{AdminDomain: d.AdminDomain}
+	}
+	d.mutex.RLock()
+	defer d.mutex.RUnlock()
+	tunnels := make(map[string]Tunnel, len(d.Tunnels))
+	for domain, tun := range d.Tunnels {
+		tunnels[domain] = normalizeTunnel(tun)
+	}
+	return &routeSnapshot{AdminDomain: d.AdminDomain, Tunnels: tunnels}
+}
+
 func NewDatabase(path string) (*Database, error) {
+	dbFilePath := filepath.Join(path, "boringproxy_db.json")
 
-	DBFolderPath = path
-
-	dbJson, err := ioutil.ReadFile(DBFolderPath + "boringproxy_db.json")
+	dbJson, err := ioutil.ReadFile(dbFilePath)
 	if err != nil {
-		log.Printf("failed reading %sboringproxy_db.json\n", DBFolderPath)
+		log.Printf("failed reading %s\n", dbFilePath)
 		dbJson = []byte("{}")
 	}
 
@@ -101,26 +158,61 @@ func NewDatabase(path string) (*Database, error) {
 		db.dnsRequests = make(map[string]namedrop.DNSRequest)
 	}
 
+	for domain, tun := range db.Tunnels {
+		db.Tunnels[domain] = normalizeTunnel(tun)
+	}
+
+	db.folderPath = path
 	db.mutex = &sync.RWMutex{}
 	db.persistCh = make(chan struct{}, 1)
+	db.persistDone = make(chan struct{})
+	db.closeCh = make(chan struct{})
+	db.publishRouteSnapshotLocked()
 	go db.persistLoop()
 	db.persist()
 
 	return db, nil
 }
 
-func (d *Database) persistLoop() {
-	for range d.persistCh {
-		d.mutex.RLock()
-		jsonBytes, err := json.MarshalIndent(d, "", "  ")
-		d.mutex.RUnlock()
+// Close stops the background persistence goroutine after flushing any pending
+// changes. Callers must not use the database after Close.
+func (d *Database) Close() {
+	d.closeOnce.Do(func() {
+		close(d.closeCh)
+		<-d.persistDone
+	})
+}
 
-		if err != nil {
-			log.Printf("Failed to serialize database: %v", err)
-			continue
-		}
-		if err := writeJsonFile(jsonBytes, DBFolderPath+"boringproxy_db.json"); err != nil {
-			log.Printf("Failed to persist database: %v", err)
+func (d *Database) writeSnapshot() {
+	d.mutex.RLock()
+	jsonBytes, err := json.MarshalIndent(d, "", "  ")
+	d.mutex.RUnlock()
+
+	if err != nil {
+		log.Printf("Failed to serialize database: %v", err)
+		return
+	}
+	dbFilePath := filepath.Join(d.folderPath, "boringproxy_db.json")
+	if err := writeJsonFile(jsonBytes, dbFilePath); err != nil {
+		log.Printf("Failed to persist database: %v", err)
+	}
+}
+
+func (d *Database) persistLoop() {
+	defer close(d.persistDone)
+	for {
+		select {
+		case <-d.persistCh:
+			d.writeSnapshot()
+		case <-d.closeCh:
+			// Flush one coalesced snapshot in case a change was queued just
+			// before Close was called.
+			select {
+			case <-d.persistCh:
+				d.writeSnapshot()
+			default:
+			}
+			return
 		}
 	}
 }
@@ -130,14 +222,12 @@ func (d *Database) SetAdminDomain(adminDomain string) {
 	defer d.mutex.Unlock()
 
 	d.AdminDomain = adminDomain
+	d.publishRouteSnapshotLocked()
 
 	d.persist()
 }
 func (d *Database) GetAdminDomain() string {
-	d.mutex.RLock()
-	defer d.mutex.RUnlock()
-
-	return d.AdminDomain
+	return d.RouteSnapshot().AdminDomain
 }
 
 func (d *Database) SetDNSRequest(requestId string, request namedrop.DNSRequest) {
@@ -235,36 +325,27 @@ func (d *Database) DeleteTokenData(token string) {
 }
 
 func (d *Database) GetTunnels() map[string]Tunnel {
-	d.mutex.RLock()
-	defer d.mutex.RUnlock()
-
-	tunnels := make(map[string]Tunnel)
-
-	for k, v := range d.Tunnels {
+	snap := d.RouteSnapshot()
+	tunnels := make(map[string]Tunnel, len(snap.Tunnels))
+	for k, v := range snap.Tunnels {
 		tunnels[k] = v
 	}
-
 	return tunnels
 }
 
 func (d *Database) GetTunnel(domain string) (Tunnel, bool) {
-	d.mutex.RLock()
-	defer d.mutex.RUnlock()
-
-	tun, exists := d.Tunnels[domain]
-
-	if !exists {
-		return Tunnel{}, false
-	}
-
-	return tun, true
+	snap := d.RouteSnapshot()
+	tun, exists := snap.Tunnels[domain]
+	return tun, exists
 }
 
 func (d *Database) SetTunnel(domain string, tun Tunnel) {
+	tun = normalizeTunnel(tun)
 	d.mutex.Lock()
 	defer d.mutex.Unlock()
 
 	d.Tunnels[domain] = tun
+	d.publishRouteSnapshotLocked()
 	d.persist()
 }
 
@@ -273,7 +354,7 @@ func (d *Database) DeleteTunnel(domain string) {
 	defer d.mutex.Unlock()
 
 	delete(d.Tunnels, domain)
-
+	d.publishRouteSnapshotLocked()
 	d.persist()
 }
 
@@ -416,6 +497,11 @@ func (d *Database) DeleteUser(username string) {
 }
 
 func (d *Database) persist() {
+	select {
+	case <-d.closeCh:
+		return
+	default:
+	}
 	select {
 	case d.persistCh <- struct{}{}:
 	default:

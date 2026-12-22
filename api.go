@@ -13,26 +13,62 @@ import (
 )
 
 type Api struct {
-	config *Config
-	db     *Database
-	auth   *Auth
-	tunMan *TunnelManager
-	mux    *http.ServeMux
+	config   *Config
+	db       *Database
+	auth     *Auth
+	tunMan   *TunnelManager
+	sessions *SessionRegistry
+	metrics  *Metrics
+	mux      *http.ServeMux
 }
 
-func NewApi(config *Config, db *Database, auth *Auth, tunMan *TunnelManager) *Api {
+func NewApi(config *Config, db *Database, auth *Auth, tunMan *TunnelManager, sessions *SessionRegistry, metrics *Metrics) *Api {
 
 	mux := http.NewServeMux()
 
-	api := &Api{config, db, auth, tunMan, mux}
+	api := &Api{config, db, auth, tunMan, sessions, metrics, mux}
 
 	mux.Handle("/tunnels", http.StripPrefix("/tunnels", http.HandlerFunc(api.handleTunnels)))
-	mux.HandleFunc("/tunnels/cleanup", api.handleTunnelCleanup)
+	mux.HandleFunc("/metrics", api.handleMetrics)
 	mux.Handle("/users/", http.StripPrefix("/users", http.HandlerFunc(api.handleUsers)))
 	mux.Handle("/tokens/", http.StripPrefix("/tokens", http.HandlerFunc(api.handleTokens)))
 	mux.Handle("/clients/", http.StripPrefix("/clients", http.HandlerFunc(api.handleClients)))
 
 	return api
+}
+
+func (a *Api) handleMetrics(w http.ResponseWriter, r *http.Request) {
+	if r.Method != "GET" {
+		w.WriteHeader(405)
+		io.WriteString(w, "Invalid method for /metrics")
+		return
+	}
+	token, err := extractToken("access_token", r)
+	if err != nil {
+		w.WriteHeader(401)
+		io.WriteString(w, "No token provided")
+		return
+	}
+	tokenData, exists := a.db.GetTokenData(token)
+	if !exists {
+		w.WriteHeader(403)
+		io.WriteString(w, "Not authorized")
+		return
+	}
+	if tokenData.Client != "" {
+		w.WriteHeader(403)
+		io.WriteString(w, "Token cannot be used to view metrics")
+		return
+	}
+	user, _ := a.db.GetUser(tokenData.Owner)
+	if !user.IsAdmin {
+		w.WriteHeader(403)
+		io.WriteString(w, "Not authorized")
+		return
+	}
+	w.Header().Set("Content-Type", "text/plain; version=0.0.4; charset=utf-8")
+	w.Header().Set("Cache-Control", "no-store")
+	a.metrics.WritePrometheus(w, a.sessions)
 }
 
 func (a *Api) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -95,9 +131,6 @@ func (a *Api) handleTunnels(w http.ResponseWriter, r *http.Request) {
 			for k, tun := range tunnels {
 				if tun.ClientName != clientName {
 					delete(tunnels, k)
-				} else {
-					tun.ServerPort = a.config.SshServerPort
-					tunnels[k] = tun
 				}
 			}
 		}
@@ -146,77 +179,6 @@ func (a *Api) handleTunnels(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(405)
 		w.Write([]byte("Invalid method for /tunnels"))
 	}
-}
-
-// handleTunnelCleanup terminates an orphaned sshd listener holding the port
-// for a tunnel. Clients call this when registering their port forward fails,
-// which commonly happens after a previous client process crashed without
-// closing its SSH connection.
-func (a *Api) handleTunnelCleanup(w http.ResponseWriter, r *http.Request) {
-	if r.Method != "POST" {
-		w.WriteHeader(405)
-		io.WriteString(w, "Invalid method for /tunnels/cleanup")
-		return
-	}
-
-	r.ParseForm()
-
-	token, err := extractToken("access_token", r)
-	if err != nil {
-		w.WriteHeader(401)
-		io.WriteString(w, "No token provided")
-		return
-	}
-
-	tokenData, exists := a.db.GetTokenData(token)
-	if !exists {
-		w.WriteHeader(403)
-		io.WriteString(w, "Not authorized")
-		return
-	}
-
-	domain := r.Form.Get("domain")
-	if domain == "" {
-		w.WriteHeader(400)
-		io.WriteString(w, "Missing domain parameter")
-		return
-	}
-
-	tunnel, exists := a.db.GetTunnel(domain)
-	if !exists {
-		w.WriteHeader(404)
-		io.WriteString(w, "Tunnel doesn't exist")
-		return
-	}
-
-	if tokenData.Client != "" {
-		if tokenData.Client != tunnel.ClientName || tokenData.Owner != tunnel.Owner {
-			w.WriteHeader(403)
-			io.WriteString(w, "Token does not have proper permissions")
-			return
-		}
-	} else {
-		user, _ := a.db.GetUser(tokenData.Owner)
-		if !user.IsAdmin && tunnel.Owner != tokenData.Owner {
-			w.WriteHeader(403)
-			io.WriteString(w, "Not authorized")
-			return
-		}
-	}
-
-	killed, err := KillOrphanedTunnelListener(tunnel.TunnelPort)
-	if err != nil {
-		w.WriteHeader(500)
-		io.WriteString(w, err.Error())
-		return
-	}
-
-	if len(killed) == 0 {
-		io.WriteString(w, "No orphaned sshd listener found")
-		return
-	}
-
-	fmt.Fprintf(w, "Terminated orphaned sshd listeners: %v", killed)
 }
 
 func (a *Api) handleUsers(w http.ResponseWriter, r *http.Request) {
@@ -446,18 +408,6 @@ func (a *Api) CreateTunnel(tokenData TokenData, params url.Values) (*Tunnel, err
 		return nil, errors.New("Non-admin users may only use loopback client addresses")
 	}
 
-	tunnelPort := 0
-	tunnelPortParam := params.Get("tunnel-port")
-	if tunnelPortParam != "" && tunnelPortParam != "Random" {
-		var err error
-		tunnelPort, err = strconv.Atoi(tunnelPortParam)
-		if err != nil || tunnelPort < 1 || tunnelPort > 65535 {
-			return nil, errors.New("Invalid tunnel-port parameter")
-		}
-	}
-
-	allowExternalTcp := params.Get("allow-external-tcp") == "on"
-
 	passwordProtect := params.Get("password-protect") == "on"
 
 	var username string
@@ -474,49 +424,24 @@ func (a *Api) CreateTunnel(tokenData TokenData, params url.Values) (*Tunnel, err
 		}
 	}
 
-	tlsTerm := params.Get("tls-termination")
-	if tlsTerm != "server" && tlsTerm != "client" && tlsTerm != "passthrough" && tlsTerm != "client-tls" && tlsTerm != "server-tls" {
+	tlsTermInput := params.Get("tls-termination")
+	if tlsTermInput == "" {
+		return nil, errors.New("Invalid tls-termination parameter")
+	}
+	tlsTerm, ok := canonicalTLSTermination(tlsTermInput)
+	if !ok {
 		return nil, errors.New("Invalid tls-termination parameter")
 	}
 
-	sshServerAddr := a.db.GetAdminDomain()
-	sshServerAddrParam := params.Get("ssh-server-addr")
-	if sshServerAddrParam != "" {
-		if !callerIsAdmin {
-			return nil, errors.New("Only admins can override ssh-server-addr")
-		}
-		if len(sshServerAddrParam) > 255 || strings.ContainsAny(sshServerAddrParam, " \t\r\n") {
-			return nil, errors.New("Invalid ssh-server-addr parameter")
-		}
-		sshServerAddr = sshServerAddrParam
-	}
-
-	sshServerPort := a.config.SshServerPort
-	sshServerPortParam := params.Get("ssh-server-port")
-	if sshServerPortParam != "" {
-		if !callerIsAdmin {
-			return nil, errors.New("Only admins can override ssh-server-port")
-		}
-		var err error
-		sshServerPort, err = strconv.Atoi(sshServerPortParam)
-		if err != nil || sshServerPort < 1 || sshServerPort > 65535 {
-			return nil, errors.New("Invalid ssh-server-port parameter")
-		}
-	}
-
 	request := Tunnel{
-		Domain:           domain,
-		Owner:            owner,
-		ClientName:       clientName,
-		ClientPort:       clientPort,
-		ClientAddress:    clientAddr,
-		TunnelPort:       tunnelPort,
-		AllowExternalTcp: allowExternalTcp,
-		AuthUsername:     username,
-		AuthPassword:     password,
-		TlsTermination:   tlsTerm,
-		ServerAddress:    sshServerAddr,
-		ServerPort:       sshServerPort,
+		Domain:         domain,
+		Owner:          owner,
+		ClientName:     clientName,
+		ClientPort:     clientPort,
+		ClientAddress:  clientAddr,
+		AuthUsername:   username,
+		AuthPassword:   password,
+		TlsTermination: tlsTerm,
 	}
 
 	tunnel, err := a.tunMan.RequestCreateTunnel(request, callerIsAdmin)
@@ -609,6 +534,9 @@ func (a *Api) DeleteToken(tokenData TokenData, params url.Values) error {
 	}
 
 	a.db.DeleteTokenData(token)
+	if a.sessions != nil {
+		a.sessions.CloseByToken(token)
+	}
 
 	return nil
 
@@ -691,6 +619,9 @@ func (a *Api) DeleteUser(tokenData TokenData, params url.Values) error {
 			a.db.DeleteTokenData(token)
 		}
 	}
+	if a.sessions != nil {
+		a.sessions.CloseByOwner(username)
+	}
 
 	return nil
 }
@@ -724,5 +655,9 @@ func (a *Api) DeleteClient(tokenData TokenData, ownerId, clientId string) error 
 		}
 	}
 
-	return a.db.DeleteClient(ownerId, clientId)
+	err := a.db.DeleteClient(ownerId, clientId)
+	if err == nil && a.sessions != nil {
+		a.sessions.CloseByClient(ownerId, clientId)
+	}
+	return err
 }

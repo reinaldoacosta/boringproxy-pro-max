@@ -66,14 +66,14 @@ func main() {
 			fmt.Fprintf(os.Stderr, "Listening on port %d\n", *port)
 			listener, err := net.Listen("tcp", fmt.Sprintf(":%d", *port))
 			if err != nil {
-				fmt.Fprintf(os.Stderr, err.Error())
+				fmt.Fprintln(os.Stderr, err.Error())
 				os.Exit(1)
 			}
 
 			for {
 				conn, err := listener.Accept()
 				if err != nil {
-					fmt.Fprintf(os.Stderr, err.Error())
+					fmt.Fprintln(os.Stderr, err.Error())
 					os.Exit(1)
 				}
 
@@ -88,10 +88,8 @@ func main() {
 		token := flagSet.String("token", "", "Access token")
 		name := flagSet.String("client-name", "", "Client name")
 		user := flagSet.String("user", "", "user")
-		certDir := flagSet.String("cert-dir", "", "TLS cert directory")
-		acmeEmail := flagSet.String("acme-email", "", "Email for ACME (ie Let's Encrypt)")
-		acmeUseStaging := flagSet.Bool("acme-use-staging", false, "Use ACME (ie Let's Encrypt) staging servers")
-		acmeCa := flagSet.String("acme-certificate-authority", "", "URI for ACME Certificate Authority")
+		tunnelPort := flagSet.Int("tunnel-port", defaultTunnelPort, "QUIC tunnel UDP port on the server")
+		connections := flagSet.Int("connections", defaultTunnelConnections, "Number of parallel QUIC tunnel connections")
 		dnsServer := flagSet.String("dns-server", "", "Custom DNS server")
 		behindProxy := flagSet.Bool("behind-proxy", false, "Whether we're running behind another reverse proxy")
 		pollInterval := flagSet.Int("poll-interval-ms", 2000, "Interval in milliseconds to poll for tunnel changes")
@@ -115,30 +113,28 @@ func main() {
 		}
 
 		config := &ClientConfig{
-			ServerAddr:     *server,
-			Token:          *token,
-			ClientName:     *name,
-			User:           *user,
-			CertDir:        *certDir,
-			AcmeEmail:      *acmeEmail,
-			AcmeUseStaging: *acmeUseStaging,
-			AcmeCa:         *acmeCa,
-			DnsServer:      *dnsServer,
-			BehindProxy:    *behindProxy,
-			PollInterval:   *pollInterval,
+			ServerAddr:   *server,
+			Token:        *token,
+			ClientName:   *name,
+			User:         *user,
+			TunnelPort:   *tunnelPort,
+			Connections:  *connections,
+			DnsServer:    *dnsServer,
+			BehindProxy:  *behindProxy,
+			PollInterval: *pollInterval,
 		}
 
 		ctx := context.Background()
 
 		client, err := NewClient(config)
 		if err != nil {
-			fmt.Fprintf(os.Stderr, err.Error())
+			fmt.Fprintln(os.Stderr, err.Error())
 			os.Exit(1)
 		}
 
 		err = client.Run(ctx)
 		if err != nil {
-			fmt.Fprintf(os.Stderr, err.Error())
+			fmt.Fprintln(os.Stderr, err.Error())
 			os.Exit(1)
 		}
 
@@ -154,7 +150,7 @@ func doTlsTunnel(server string, in io.Reader, out io.Writer) {
 		//RootCAs: roots,
 	})
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "Failed to connect: "+err.Error())
+		fmt.Fprintln(os.Stderr, "Failed to connect: "+err.Error())
 		os.Exit(1)
 	}
 

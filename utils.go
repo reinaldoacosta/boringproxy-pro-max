@@ -12,7 +12,6 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
-	"strconv"
 	"strings"
 )
 
@@ -143,8 +142,7 @@ func genRandomCode(length int) (string, error) {
 
 var domainRegexp = regexp.MustCompile(`^[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?)*$`)
 
-// validateDomain only allows valid DNS hostnames. This is critical because
-// tunnel domains are written into the SSH authorized_keys file.
+// validateDomain only allows valid DNS hostnames.
 func validateDomain(domain string) error {
 	if len(domain) == 0 || len(domain) > 253 {
 		return errors.New("Invalid domain")
@@ -166,31 +164,4 @@ func isLoopbackHost(addr string) bool {
 	}
 	ip := net.ParseIP(host)
 	return ip != nil && ip.IsLoopback()
-}
-
-func randomOpenPort() (int, error) {
-	listener, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		return 0, err
-	}
-
-	addrParts := strings.Split(listener.Addr().String(), ":")
-	port, err := strconv.Atoi(addrParts[len(addrParts)-1])
-	if err != nil {
-		listener.Close()
-		return 0, err
-	}
-
-	listener.Close()
-
-	return port, nil
-}
-
-func stringInArray(value string, array []string) bool {
-	for _, item := range array {
-		if item == value {
-			return true
-		}
-	}
-	return false
 }

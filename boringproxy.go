@@ -8,21 +8,22 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"log/slog"
 	"net"
 	"net/http"
 	"os"
 	"strings"
-	"sync"
 	"time"
 
 	"github.com/caddyserver/certmagic"
 	"github.com/mdp/qrterminal/v3"
+	"github.com/quic-go/quic-go/http3"
 
 	"github.com/takingnames/namedrop-go"
 )
 
 type Config struct {
-	SshServerPort  int    `json:"ssh_server_port"`
+	TunnelPort     int    `json:"tunnel_port"`
 	PublicIp       string `json:"public_ip"`
 	namedropClient *namedrop.Client
 	autoCerts      bool
@@ -35,17 +36,10 @@ type SmtpConfig struct {
 	Password string
 }
 
-type Server struct {
-	db           *Database
-	tunMan       *TunnelManager
-	httpClient   *http.Client
-	httpListener *PassthroughListener
-}
-
 func Listen() {
 	flagSet := flag.NewFlagSet(os.Args[0], flag.ExitOnError)
 	newAdminDomain := flagSet.String("admin-domain", "", "Admin Domain")
-	sshServerPort := flagSet.Int("ssh-server-port", 22, "SSH Server Port")
+	tunnelPort := flagSet.Int("tunnel-port", defaultTunnelPort, "QUIC tunnel UDP port")
 	dbDir := flagSet.String("db-dir", "", "Database file directory")
 	certDir := flagSet.String("cert-dir", "", "TLS cert directory")
 	printLogin := flagSet.Bool("print-login", false, "Prints admin login information")
@@ -102,7 +96,7 @@ func Listen() {
 	}
 
 	if *certDir != "" {
-		certmagic.Default.Storage = &certmagic.FileStorage{*certDir}
+		certmagic.Default.Storage = &certmagic.FileStorage{Path: *certDir}
 	}
 	//certmagic.DefaultACME.DisableHTTPChallenge = true
 	//certmagic.DefaultACME.DisableTLSALPNChallenge = true
@@ -169,7 +163,7 @@ func Listen() {
 	}
 
 	config := &Config{
-		SshServerPort:  *sshServerPort,
+		TunnelPort:     *tunnelPort,
 		PublicIp:       ip,
 		namedropClient: namedropClient,
 		autoCerts:      autoCerts,
@@ -177,162 +171,96 @@ func Listen() {
 
 	tunMan := NewTunnelManager(config, db, certConfig)
 
-	api := NewApi(config, db, auth, tunMan)
+	metrics := newMetrics()
+	sessions := NewSessionRegistry(metrics)
+	api := NewApi(config, db, auth, tunMan, sessions, metrics)
 
 	webUiHandler := NewWebUiHandler(config, db, api, auth)
 
-	httpClient := &http.Client{
-		Transport: &http.Transport{
-			Proxy: http.ProxyFromEnvironment,
-			DialContext: (&net.Dialer{
-				Timeout:   10 * time.Second,
-				KeepAlive: 30 * time.Second,
-			}).DialContext,
-			ForceAttemptHTTP2:     true,
-			MaxIdleConns:          100,
-			MaxIdleConnsPerHost:   100,
-			IdleConnTimeout:       90 * time.Second,
-			TLSHandshakeTimeout:   10 * time.Second,
-			ExpectContinueTimeout: 1 * time.Second,
-			ResponseHeaderTimeout: 5 * time.Minute,
-		},
-		// Don't follow redirects
-		CheckRedirect: func(req *http.Request, via []*http.Request) error {
-			return http.ErrUseLastResponse
-		},
-	}
-
 	httpListener := NewPassthroughListener()
 
-	p := &Server{db, tunMan, httpClient, httpListener}
+	p := &Server{
+		config:         config,
+		db:             db,
+		tunMan:         tunMan,
+		sessions:       sessions,
+		metrics:        metrics,
+		behindProxy:    *behindProxy,
+		certConfig:     certConfig,
+		auth:           auth,
+		api:            api,
+		webUi:          webUiHandler,
+		httpListener:   httpListener,
+		namedropClient: namedropClient,
+		autoCerts:      autoCerts,
+	}
+
+	mux := http.NewServeMux()
+	mux.HandleFunc("/", p.handleHTTPRequest)
+
+	quietSlog := slog.New(slog.NewTextHandler(io.Discard, nil))
+	http3Server := &http3.Server{
+		Handler:           mux,
+		ReadHeaderTimeout: 30 * time.Second,
+		IdleTimeout:       120 * time.Second,
+		Logger:            quietSlog,
+	}
+
+	shareHTTP3Listener := *tunnelPort == *httpsPort
+	tunnelNextProtos := []string{tunnelALPN}
+	if shareHTTP3Listener {
+		tunnelNextProtos = append(tunnelNextProtos, http3.NextProtoH3)
+	}
+	tunnelTLSConfig := &tls.Config{
+		GetCertificate: certConfig.GetCertificate,
+		NextProtos:     tunnelNextProtos,
+		MinVersion:     tls.VersionTLS13,
+	}
+	quicTransport, err := NewQUICTransport(fmt.Sprintf(":%d", *tunnelPort), tunnelTLSConfig, defaultQUICConfig())
+	if err != nil {
+		log.Fatal(err)
+	}
+	p.sessionTransport = quicTransport
+	http3Enabled := shareHTTP3Listener
+	if shareHTTP3Listener {
+		quicTransport.SetHTTP3Server(http3Server)
+	} else {
+		h3TLSConfig := &tls.Config{
+			GetCertificate: certConfig.GetCertificate,
+			NextProtos:     []string{http3.NextProtoH3},
+			MinVersion:     tls.VersionTLS13,
+		}
+		if _, err := StartHTTP3Listener(context.Background(), fmt.Sprintf(":%d", *httpsPort), h3TLSConfig, defaultQUICConfig(), http3Server); err != nil {
+			log.Printf("WARNING: failed to start HTTP/3 listener on UDP :%d: %v", *httpsPort, err)
+		} else {
+			http3Enabled = true
+		}
+	}
+	if http3Enabled {
+		p.altSvc = fmt.Sprintf(`h3=":%d"; ma=86400`, *httpsPort)
+		log.Printf("HTTP/3 edge listener ready on UDP :%d", *httpsPort)
+	}
+	go p.serveTunnelSessions(context.Background(), quicTransport)
+	log.Printf("Tunnel session listener ready on UDP :%d", *tunnelPort)
 
 	tlsConfig := &tls.Config{
 		GetCertificate: certConfig.GetCertificate,
-		NextProtos:     []string{"h2", "acme-tls/1"},
+		NextProtos:     []string{"h2", "http/1.1", "acme-tls/1"},
+		MinVersion:     tls.VersionTLS12,
 	}
 	tlsListener := tls.NewListener(httpListener, tlsConfig)
 
-	http.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
-		timestamp := time.Now().Format(time.RFC3339)
-
-		remoteIp, _, err := net.SplitHostPort(r.RemoteAddr)
-		if err != nil {
-			w.WriteHeader(500)
-			io.WriteString(w, err.Error())
-			return
-		}
-		fmt.Println(fmt.Sprintf("%s %s %s %s %s", timestamp, remoteIp, r.Method, r.Host, r.URL.Path))
-
-		hostParts := strings.Split(r.Host, ":")
-		hostDomain := hostParts[0]
-
-		if r.URL.Path == "/namedrop/callback" {
-			r.ParseForm()
-
-			errorParam := r.Form.Get("error")
-			requestId := r.Form.Get("state")
-			code := r.Form.Get("code")
-
-			if errorParam != "" {
-				db.DeleteDNSRequest(requestId)
-
-				http.Redirect(w, r, "/alert?message=Domain request failed", 303)
-				return
-			}
-
-			namedropTokenData, err := namedropClient.GetToken(requestId, code)
-			if err != nil {
-				w.WriteHeader(500)
-				io.WriteString(w, err.Error())
-				return
-			}
-
-			domain := namedropTokenData.Scopes[0].Domain
-			host := namedropTokenData.Scopes[0].Host
-
-			recordType := "AAAA"
-			if IsIPv4(config.PublicIp) {
-				recordType = "A"
-			}
-
-			createRecordReq := namedrop.Record{
-				Domain: domain,
-				Host:   host,
-				Type:   recordType,
-				Value:  config.PublicIp,
-				TTL:    300,
-			}
-
-			err = namedropClient.CreateRecord(createRecordReq)
-			if err != nil {
-				w.WriteHeader(500)
-				io.WriteString(w, err.Error())
-				return
-			}
-
-			fqdn := host + "." + domain
-
-			if db.GetAdminDomain() == "" {
-				db.SetAdminDomain(fqdn)
-				namedropClient.SetDomain(fqdn)
-
-				if autoCerts {
-					// TODO: Might want to get all certs here, not just the admin domain
-					err := certConfig.ManageSync(r.Context(), []string{fqdn})
-					if err != nil {
-						log.Fatal(err)
-					}
-				}
-
-				url := fmt.Sprintf("https://%s", fqdn)
-
-				// Automatically log using the first found admin token. This is safe to do here
-				// because we know that retrieving the admin domain was initiated from the CLI.
-				tokens := db.GetTokens()
-				for token, tokenData := range tokens {
-					if tokenData.Owner == "admin" {
-						code, codeErr := auth.CreateLoginCode(token)
-						if codeErr == nil {
-							url = url + "/login?code=" + code
-						}
-						break
-					}
-				}
-
-				http.Redirect(w, r, url, 303)
-			} else {
-				adminDomain := db.GetAdminDomain()
-				http.Redirect(w, r, fmt.Sprintf("https://%s/edit-tunnel?domain=%s", adminDomain, fqdn), 303)
-			}
-
-		} else if hostDomain == db.GetAdminDomain() {
-			if strings.HasPrefix(r.URL.Path, "/api/") {
-				http.StripPrefix("/api", api).ServeHTTP(w, r)
-			} else {
-				webUiHandler.handleWebUiRequest(w, r)
-			}
-		} else {
-
-			tunnel, exists := db.GetTunnel(hostDomain)
-			if !exists {
-				errMessage := fmt.Sprintf("No tunnel attached to %s", hostDomain)
-				w.WriteHeader(500)
-				io.WriteString(w, errMessage)
-				return
-			}
-
-			proxyRequest(w, r, tunnel, httpClient, "localhost", tunnel.TunnelPort, *behindProxy)
-		}
-	})
+	quietLog := log.New(io.Discard, "", 0)
 
 	go func() {
 
 		if *allowHttp {
 			plainServer := &http.Server{
 				Addr:              fmt.Sprintf(":%d", *httpPort),
-				Handler:           http.DefaultServeMux,
+				Handler:           mux,
 				ReadHeaderTimeout: 30 * time.Second,
 				IdleTimeout:       120 * time.Second,
+				ErrorLog:          quietLog,
 			}
 			if err := plainServer.ListenAndServe(); err != nil {
 				log.Fatalf("ListenAndServe error: %v", err)
@@ -348,6 +276,7 @@ func Listen() {
 				Handler:           http.HandlerFunc(redirectTLS),
 				ReadHeaderTimeout: 30 * time.Second,
 				IdleTimeout:       120 * time.Second,
+				ErrorLog:          quietLog,
 			}
 			if err := redirectServer.ListenAndServe(); err != nil {
 				log.Fatalf("ListenAndServe error: %v", err)
@@ -357,9 +286,10 @@ func Listen() {
 	}()
 
 	tlsHttpServer := &http.Server{
-		Handler:           http.DefaultServeMux,
+		Handler:           mux,
 		ReadHeaderTimeout: 30 * time.Second,
 		IdleTimeout:       120 * time.Second,
+		ErrorLog:          quietLog,
 	}
 	go func() {
 		if err := tlsHttpServer.Serve(tlsListener); err != nil && err != http.ErrServerClosed {
@@ -383,64 +313,6 @@ func Listen() {
 
 		go p.handleConnection(conn, certConfig)
 	}
-}
-
-func (p *Server) handleConnection(clientConn net.Conn, certConfig *certmagic.Config) {
-
-	clientConn.SetReadDeadline(time.Now().Add(10 * time.Second))
-	clientHello, clientReader, err := peekClientHello(clientConn)
-	if err != nil {
-		log.Println("peekClientHello error", err)
-		clientConn.Close()
-		return
-	}
-	clientConn.SetReadDeadline(time.Time{})
-
-	passConn := NewProxyConn(clientConn, clientReader)
-
-	tunnel, exists := p.db.GetTunnel(clientHello.ServerName)
-
-	if exists && (tunnel.TlsTermination == "client" || tunnel.TlsTermination == "passthrough" || tunnel.TlsTermination == "client-tls") {
-		p.passthroughRequest(passConn, tunnel)
-	} else if exists && tunnel.TlsTermination == "server-tls" {
-		useTls := true
-		err := ProxyTcp(passConn, "127.0.0.1", tunnel.TunnelPort, useTls, certConfig)
-		if err != nil {
-			log.Println(err.Error())
-			return
-		}
-	} else {
-		p.httpListener.PassConn(passConn)
-	}
-}
-
-func (p *Server) passthroughRequest(conn net.Conn, tunnel Tunnel) {
-	defer conn.Close()
-
-	upstreamAddr := fmt.Sprintf("localhost:%d", tunnel.TunnelPort)
-	upstreamConn, err := net.Dial("tcp", upstreamAddr)
-
-	if err != nil {
-		log.Print(err)
-		return
-	}
-	defer upstreamConn.Close()
-
-	var wg sync.WaitGroup
-	wg.Add(2)
-
-	go func() {
-		io.Copy(conn, upstreamConn)
-		conn.(*ProxyConn).CloseWrite()
-		wg.Done()
-	}()
-	go func() {
-		io.Copy(upstreamConn, conn)
-		upstreamConn.(*net.TCPConn).CloseWrite()
-		wg.Done()
-	}()
-
-	wg.Wait()
 }
 
 func setAdminDomain(certConfig *certmagic.Config, db *Database, namedropClient *namedrop.Client, autoCerts bool) error {

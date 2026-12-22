@@ -1,11 +1,13 @@
 package main
 
 import (
+	"context"
 	"crypto/subtle"
 	"fmt"
 	"io"
 	"net"
 	"net/http"
+	"net/http/httputil"
 	"sync"
 	"time"
 )
@@ -78,14 +80,111 @@ func clearBasicAuthFailures(ip string) {
 	delete(basicAuthFailures.entries, ip)
 }
 
-func proxyRequest(w http.ResponseWriter, r *http.Request, tunnel Tunnel, httpClient *http.Client, address string, port int, behindProxy bool) {
+func remoteHostOnly(addr string) string {
+	if host, _, err := net.SplitHostPort(addr); err == nil {
+		return host
+	}
+	return addr
+}
 
-	remoteHost := r.RemoteAddr
-	if h, _, err := net.SplitHostPort(r.RemoteAddr); err == nil {
-		remoteHost = h
+type tunnelProxy struct {
+	handler     *httputil.ReverseProxy
+	transport   *http.Transport
+	tunnel      Tunnel
+	behindProxy bool
+}
+
+// newTunnelProxy builds a streaming-capable HTTP reverse proxy whose upstream
+// connections are QUIC multiplexed streams to the connector for this tunnel.
+func newTunnelProxy(tunnel Tunnel, sessions *SessionRegistry, metrics *Metrics, behindProxy bool) *tunnelProxy {
+	transport := &http.Transport{
+		DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
+			openCtx, cancel := context.WithTimeout(ctx, streamOpenTimeout)
+			defer cancel()
+			return sessions.OpenStream(openCtx, tunnel.Owner, tunnel.ClientName, StreamHeader{
+				Kind:   streamKindHTTP,
+				Domain: tunnel.Domain,
+			})
+		},
+		ForceAttemptHTTP2:     false,
+		MaxIdleConns:          1024,
+		MaxIdleConnsPerHost:   256,
+		IdleConnTimeout:       90 * time.Second,
+		ResponseHeaderTimeout: 60 * time.Second,
+		ExpectContinueTimeout: time.Second,
+		DisableCompression:    true,
 	}
 
+	proxy := &httputil.ReverseProxy{
+		Rewrite: func(pr *httputil.ProxyRequest) {
+			in := pr.In
+			out := pr.Out
+
+			out.URL.Scheme = "http"
+			out.URL.Host = tunnel.Domain
+			out.Host = tunnel.Domain
+
+			scheme := "https"
+			if in.TLS == nil {
+				scheme = "http"
+			}
+			out.Header.Set("X-Forwarded-Proto", scheme)
+			out.Header.Set("X-Forwarded-Host", in.Host)
+
+			remoteHost := remoteHostOnly(in.RemoteAddr)
+			xForwardedFor := remoteHost
+			if behindProxy {
+				if incoming := in.Header.Get("X-Forwarded-For"); incoming != "" {
+					xForwardedFor = incoming + ", " + remoteHost
+				}
+			}
+			out.Header.Set("X-Forwarded-For", xForwardedFor)
+			out.Header.Set("Forwarded", fmt.Sprintf("for=%s", remoteHost))
+		},
+		Transport:     transport,
+		FlushInterval: -1, // flush streaming and SSE responses immediately
+		ErrorHandler: func(w http.ResponseWriter, r *http.Request, err error) {
+			if metrics != nil {
+				metrics.HTTPProxyErrors.Add(1)
+			}
+			w.WriteHeader(http.StatusBadGateway)
+			_, _ = io.WriteString(w, err.Error())
+		},
+	}
+
+	return &tunnelProxy{
+		handler:     proxy,
+		transport:   transport,
+		tunnel:      tunnel,
+		behindProxy: behindProxy,
+	}
+}
+
+type tunnelProxyKey struct {
+	Domain         string
+	Owner          string
+	ClientName     string
+	TlsTermination string
+}
+
+func (p *Server) getTunnelProxy(tunnel Tunnel) *tunnelProxy {
+	key := tunnelProxyKey{
+		Domain:         tunnel.Domain,
+		Owner:          tunnel.Owner,
+		ClientName:     tunnel.ClientName,
+		TlsTermination: tunnel.TlsTermination,
+	}
+	if cached, ok := p.proxies.Load(key); ok {
+		return cached.(*tunnelProxy)
+	}
+	created := newTunnelProxy(tunnel, p.sessions, p.metrics, p.behindProxy)
+	actual, _ := p.proxies.LoadOrStore(key, created)
+	return actual.(*tunnelProxy)
+}
+
+func (p *Server) serveHTTPProxy(w http.ResponseWriter, r *http.Request, tunnel Tunnel) {
 	if tunnel.AuthUsername != "" || tunnel.AuthPassword != "" {
+		remoteHost := remoteHostOnly(r.RemoteAddr)
 		if basicAuthBlocked(remoteHost) {
 			w.Header().Set("Retry-After", "60")
 			w.WriteHeader(http.StatusTooManyRequests)
@@ -95,7 +194,7 @@ func proxyRequest(w http.ResponseWriter, r *http.Request, tunnel Tunnel, httpCli
 		username, password, ok := r.BasicAuth()
 		if !ok {
 			w.Header()["WWW-Authenticate"] = []string{"Basic"}
-			w.WriteHeader(401)
+			w.WriteHeader(http.StatusUnauthorized)
 			return
 		}
 
@@ -104,106 +203,19 @@ func proxyRequest(w http.ResponseWriter, r *http.Request, tunnel Tunnel, httpCli
 		if userOK&passOK != 1 {
 			recordBasicAuthFailure(remoteHost)
 			w.Header()["WWW-Authenticate"] = []string{"Basic"}
-			w.WriteHeader(401)
+			w.WriteHeader(http.StatusUnauthorized)
 			return
 		}
 		clearBasicAuthFailures(remoteHost)
+
+		// Do not leak tunnel basic-auth credentials to the upstream service.
+		r.Header.Del("Authorization")
+		r.Header.Del("Proxy-Authorization")
 	}
 
-	downstreamReqHeaders := r.Header.Clone()
-
-	// Do not leak tunnel basic-auth credentials to the upstream service.
-	if tunnel.AuthUsername != "" || tunnel.AuthPassword != "" {
-		downstreamReqHeaders.Del("Authorization")
-		downstreamReqHeaders.Del("Proxy-Authorization")
+	if p.metrics != nil {
+		p.metrics.HTTPRequests.Add(1)
 	}
 
-	upstreamAddr := fmt.Sprintf("%s:%d", address, port)
-	upstreamUrl := fmt.Sprintf("http://%s%s", upstreamAddr, r.URL.RequestURI())
-
-	upstreamReq, err := http.NewRequestWithContext(r.Context(), r.Method, upstreamUrl, r.Body)
-	if err != nil {
-		errMessage := fmt.Sprintf("%s", err)
-		w.WriteHeader(500)
-		io.WriteString(w, errMessage)
-		return
-	}
-
-	// ContentLength needs to be set manually because otherwise it is
-	// stripped by golang. See:
-	// https://golang.org/pkg/net/http/#Request.Write
-	upstreamReq.ContentLength = r.ContentLength
-
-	upstreamReq.Header = downstreamReqHeaders
-
-	scheme := "https"
-	if r.TLS == nil {
-		scheme = "http"
-	}
-	upstreamReq.Header["X-Forwarded-Proto"] = []string{scheme}
-
-	upstreamReq.Header["X-Forwarded-Host"] = []string{r.Host}
-
-	xForwardedFor := remoteHost
-
-	if behindProxy {
-		incomingForwardedFor := downstreamReqHeaders.Get("X-Forwarded-For")
-		if incomingForwardedFor != "" {
-			xForwardedFor = incomingForwardedFor + ", " + remoteHost
-		}
-	}
-
-	upstreamReq.Header.Set("X-Forwarded-For", xForwardedFor)
-	upstreamReq.Header.Set("Forwarded", fmt.Sprintf("for=%s", remoteHost))
-
-	// TODO: This might need to be more generic, but using r.Host. However,
-	// I think that may have security implications for things like DNS
-	// rebinding attacks. Not sure.
-	upstreamReq.Host = tunnel.Domain
-
-	upstreamRes, err := httpClient.Do(upstreamReq)
-	if err != nil {
-		errMessage := fmt.Sprintf("%s", err)
-		w.WriteHeader(502)
-		io.WriteString(w, errMessage)
-		return
-	}
-	defer upstreamRes.Body.Close()
-
-	var forwardHeaders map[string][]string
-
-	if r.ProtoMajor > 1 {
-		forwardHeaders = stripConnectionHeaders(upstreamRes.Header)
-	} else {
-		forwardHeaders = upstreamRes.Header
-	}
-
-	downstreamResHeaders := w.Header()
-
-	for k, v := range forwardHeaders {
-		downstreamResHeaders[k] = v
-	}
-
-	w.WriteHeader(upstreamRes.StatusCode)
-	io.Copy(w, upstreamRes.Body)
-}
-
-// Need to strip out headers that shouldn't be forwarded from HTTP/1.1 to
-// HTTP/2. See https://tools.ietf.org/html/rfc7540#section-8.1.2.2
-var connectionHeaders = []string{
-	"Connection", "Keep-Alive", "Proxy-Connection", "Transfer-Encoding", "Upgrade",
-}
-
-func stripConnectionHeaders(headers map[string][]string) map[string][]string {
-	forwardHeaders := make(map[string][]string)
-
-	for k, v := range headers {
-		if stringInArray(k, connectionHeaders) {
-			continue
-		}
-
-		forwardHeaders[k] = v
-	}
-
-	return forwardHeaders
+	p.getTunnelProxy(tunnel).handler.ServeHTTP(w, r)
 }

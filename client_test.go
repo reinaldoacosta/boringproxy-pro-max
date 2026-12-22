@@ -2,43 +2,40 @@ package main
 
 import (
 	"context"
+	"crypto/tls"
+	"errors"
 	"testing"
 	"time"
+
+	"github.com/quic-go/quic-go"
 )
 
-// BoreTunnel used to return immediately when ssh.Dial failed, leaving the
-// tunnel cached without any retry until the config changed. It should keep
-// retrying until its context is cancelled.
-func TestBoreTunnelRetriesAfterDialFailure(t *testing.T) {
-	_, privKey, err := MakeSSHKeyPair()
-	if err != nil {
-		t.Fatalf("failed to make SSH key pair: %v", err)
-	}
-
-	c := &Client{}
-	tunnel := Tunnel{
-		Domain:           "test.example.com",
-		ServerAddress:    "127.0.0.1",
-		ServerPort:       1, // nothing listening: dial fails immediately
-		Username:         "test",
-		TunnelPort:       12345,
-		TunnelPrivateKey: privKey,
-		TlsTermination:   "passthrough",
+// The session loop must keep retrying after a dial failure instead of exiting.
+func TestRunSessionLoopRetriesAfterDialFailure(t *testing.T) {
+	c := &Client{
+		server:     "127.0.0.1",
+		serverHost: "127.0.0.1",
+		tunnelPort: 1,
+		clientName: "test-client",
+		metrics:    newMetrics(),
+		dialSession: func(ctx context.Context, addr string, tlsConfig *tls.Config, quicConfig *quic.Config) (MultiplexedSession, error) {
+			return nil, errors.New("dial failed")
+		},
 	}
 
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 
-	done := make(chan error, 1)
+	done := make(chan struct{}, 1)
 	go func() {
-		done <- c.BoreTunnel(ctx, tunnel)
+		c.runSessionLoop(ctx)
+		done <- struct{}{}
 	}()
 
 	select {
-	case err := <-done:
-		t.Fatalf("BoreTunnel exited after a dial failure instead of retrying: %v", err)
+	case <-done:
+		t.Fatal("runSessionLoop exited after a dial failure instead of retrying")
 	case <-time.After(300 * time.Millisecond):
-		// Still running and retrying, as expected.
 	}
 
 	cancel()
@@ -46,6 +43,6 @@ func TestBoreTunnelRetriesAfterDialFailure(t *testing.T) {
 	select {
 	case <-done:
 	case <-time.After(2 * time.Second):
-		t.Fatal("BoreTunnel did not stop after context cancellation")
+		t.Fatal("runSessionLoop did not stop after context cancellation")
 	}
 }

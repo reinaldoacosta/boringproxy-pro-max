@@ -11,7 +11,7 @@ WorkingDirectory=/home/boringproxy/
 ExecStart=/usr/local/bin/boringproxy client \
 	-server bp.example.com \
 	-token your-bp-server-token \
-	-acme-email your-email-address
+	-connections 2
 
 [Install]
 WantedBy=multi-user.target

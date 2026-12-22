@@ -36,11 +36,7 @@ Add user *boringproxy* to group *boringproxy*
 usermod -a -G boringproxy boringproxy
 ```
 
-Create SSH folder for user. BoringProxy assumes the folder already exists. If it does not exist, the program will fail to add tunnels.
-```bash
-mkdir /home/boringproxy/.ssh
-chown boringproxy:boringproxy /home/boringproxy/.ssh
-```
+The server also listens for connector sessions (and public HTTP/3 traffic) on UDP port 443 by default (`-tunnel-port` / `-https-port`). Make sure this UDP port is open in your firewall. No SSH server or `.ssh` directory is required anymore.
 
 ## Server
 

@@ -5,10 +5,6 @@
   <div class='tn-attribute__value'><a href='https://{{$.Tunnel.Domain}}'>{{$.Tunnel.Domain}}</a></div>
 </div>
 <div class='tn-attribute'>
-  <div class='tn-attribute__name'>Server Tunnel Port:</div>
-  <div class='tn-attribute__value'>{{$.Tunnel.TunnelPort}}</div>
-</div>
-<div class='tn-attribute'>
   <div class='tn-attribute__name'>Client:</div>
   <div class='tn-attribute__value'>{{$.Tunnel.ClientName}}</div>
 </div>
@@ -21,16 +17,11 @@
   <div class='tn-attribute__value'>{{$.Tunnel.TlsTermination}}</div>
 </div>
 <div class='tn-attribute'>
-  <div class='tn-attribute__name'>Allow External TCP:</div>
-  <div class='tn-attribute__value'>{{$.Tunnel.AllowExternalTcp}}</div>
-</div>
-<div class='tn-attribute'>
   <div class='tn-attribute__name'>Owner:</div>
   <div class='tn-attribute__value'>{{$.Tunnel.Owner}}</div>
 </div>
 
 <div class='button-row'>
-  <a class='button' href="/tunnel-private-key?domain={{$.Tunnel.Domain}}">Download Private Key</a>
   <a class='button' href="/confirm-delete-tunnel?domain={{$.Tunnel.Domain}}">Delete</a>
 </div>
 
