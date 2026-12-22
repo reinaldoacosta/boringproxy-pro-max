@@ -9,7 +9,7 @@ import (
 	"html/template"
 	"io"
 	"net/http"
-	//"net/url"
+	"net/url"
 	//"os"
 	"strings"
 	"sync"
@@ -58,11 +58,13 @@ type LoginData struct {
 }
 
 func NewWebUiHandler(config *Config, db *Database, api *Api, auth *Auth) *WebUiHandler {
+	tmpl := template.Must(template.ParseFS(fs, "templates/*.tmpl"))
 	return &WebUiHandler{
 		config:          config,
 		db:              db,
 		api:             api,
 		auth:            auth,
+		tmpl:            tmpl,
 		pendingRequests: make(map[string]chan ReqResult),
 		mutex:           &sync.Mutex{},
 	}
@@ -71,11 +73,6 @@ func NewWebUiHandler(config *Config, db *Database, api *Api, auth *Auth) *WebUiH
 func (h *WebUiHandler) handleWebUiRequest(w http.ResponseWriter, r *http.Request) {
 
 	var err error
-	h.tmpl, err = template.ParseFS(fs, "templates/*.tmpl")
-	if err != nil {
-		fmt.Println(err.Error())
-		return
-	}
 
 	// Login must be reachable before authentication (it exchanges a login code
 	// or token POSTed from the login form for a session cookie).
@@ -111,12 +108,6 @@ func (h *WebUiHandler) handleWebUiRequest(w http.ResponseWriter, r *http.Request
 	}
 
 	user, _ := h.db.GetUser(tokenData.Owner)
-
-	tunnels := h.api.GetTunnels(tokenData)
-
-	for domain, tun := range tunnels {
-		tunnels[domain] = tun
-	}
 
 	switch r.URL.Path {
 	case "/users":
@@ -624,34 +615,43 @@ func (h *WebUiHandler) handleTunnels(w http.ResponseWriter, r *http.Request, tok
 
 func (h *WebUiHandler) handleCreateTunnel(w http.ResponseWriter, r *http.Request, tokenData TokenData) {
 
+	r.ParseForm()
+	form := make(url.Values, len(r.Form))
+	for k, v := range r.Form {
+		form[k] = append([]string(nil), v...)
+	}
+
 	pendingId, err := genRandomCode(16)
 	if err != nil {
 		w.WriteHeader(400)
 		h.alertDialog(w, r, err.Error(), "/tunnels")
+		return
 	}
 
-	doneSignal := make(chan ReqResult)
+	doneSignal := make(chan ReqResult, 1)
 	h.mutex.Lock()
 	h.pendingRequests[pendingId] = doneSignal
 	h.mutex.Unlock()
 
 	go func() {
-
-		r.ParseForm()
-
-		_, err := h.api.CreateTunnel(tokenData, r.Form)
-
+		_, err := h.api.CreateTunnel(tokenData, form)
 		doneSignal <- ReqResult{err, "/tunnels"}
 	}()
 
-	timeout := make(chan bool, 1)
-	go func() {
-		time.Sleep(100 * time.Millisecond)
-		timeout <- true
-	}()
+	// Clean up entries if the browser never fetches /loading.
+	time.AfterFunc(10*time.Minute, func() {
+		h.mutex.Lock()
+		if h.pendingRequests[pendingId] == doneSignal {
+			delete(h.pendingRequests, pendingId)
+		}
+		h.mutex.Unlock()
+	})
+
+	timer := time.NewTimer(100 * time.Millisecond)
+	defer timer.Stop()
 
 	select {
-	case <-timeout:
+	case <-timer.C:
 		url := fmt.Sprintf("/loading?id=%s", pendingId)
 
 		data := &LoadingData{
@@ -659,14 +659,19 @@ func (h *WebUiHandler) handleCreateTunnel(w http.ResponseWriter, r *http.Request
 			TargetUrl: url,
 		}
 
-		h.tmpl.ExecuteTemplate(w, "loading.tmpl", data)
-		if err != nil {
+		if err := h.tmpl.ExecuteTemplate(w, "loading.tmpl", data); err != nil {
 			w.WriteHeader(500)
 			h.alertDialog(w, r, err.Error(), "/tunnels")
 			return
 		}
 
 	case result := <-doneSignal:
+		h.mutex.Lock()
+		if h.pendingRequests[pendingId] == doneSignal {
+			delete(h.pendingRequests, pendingId)
+		}
+		h.mutex.Unlock()
+
 		if result.err != nil {
 			w.WriteHeader(400)
 			h.alertDialog(w, r, result.err.Error(), result.redirectUrl)
@@ -871,7 +876,8 @@ func (h *WebUiHandler) handleLoading(w http.ResponseWriter, r *http.Request) {
 
 	if r.Method != "GET" {
 		w.WriteHeader(405)
-		h.alertDialog(w, r, "Invalid method for users", "/tunnels")
+		h.alertDialog(w, r, "Invalid method for loading", "/tunnels")
+		return
 	}
 
 	r.ParseForm()
@@ -879,17 +885,26 @@ func (h *WebUiHandler) handleLoading(w http.ResponseWriter, r *http.Request) {
 	pendingId := r.Form.Get("id")
 
 	h.mutex.Lock()
-	doneSignal := h.pendingRequests[pendingId]
+	doneSignal, exists := h.pendingRequests[pendingId]
 	delete(h.pendingRequests, pendingId)
 	h.mutex.Unlock()
 
-	result := <-doneSignal
-
-	if result.err != nil {
-		w.WriteHeader(400)
-		h.alertDialog(w, r, result.err.Error(), result.redirectUrl)
+	if !exists || doneSignal == nil {
+		w.WriteHeader(404)
+		h.alertDialog(w, r, "Pending tunnel request not found", "/tunnels")
 		return
 	}
 
-	http.Redirect(w, r, result.redirectUrl, 303)
+	select {
+	case result := <-doneSignal:
+		if result.err != nil {
+			w.WriteHeader(400)
+			h.alertDialog(w, r, result.err.Error(), result.redirectUrl)
+			return
+		}
+
+		http.Redirect(w, r, result.redirectUrl, 303)
+	case <-r.Context().Done():
+		return
+	}
 }

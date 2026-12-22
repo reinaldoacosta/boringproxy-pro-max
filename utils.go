@@ -17,11 +17,14 @@ import (
 )
 
 func saveJson(data interface{}, filePath string) error {
-	jsonStr, err := json.MarshalIndent(data, "", "  ")
+	jsonBytes, err := json.MarshalIndent(data, "", "  ")
 	if err != nil {
 		return errors.New("Error serializing JSON")
 	}
+	return writeJsonFile(jsonBytes, filePath)
+}
 
+func writeJsonFile(jsonBytes []byte, filePath string) error {
 	dir := filepath.Dir(filePath)
 	tmpFile, err := os.CreateTemp(dir, ".boringproxy-db-*.tmp")
 	if err != nil {
@@ -35,7 +38,7 @@ func saveJson(data interface{}, filePath string) error {
 		return fmt.Errorf("Error setting database file permissions: %w", err)
 	}
 
-	if _, err := tmpFile.Write(jsonStr); err != nil {
+	if _, err := tmpFile.Write(jsonBytes); err != nil {
 		tmpFile.Close()
 		return fmt.Errorf("Error writing database file: %w", err)
 	}

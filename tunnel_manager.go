@@ -55,14 +55,21 @@ func NewTunnelManager(config *Config, db *Database, certConfig *certmagic.Config
 	}
 
 	if config.autoCerts {
+		var wg sync.WaitGroup
 		for domainName, tun := range db.GetTunnels() {
 			if tun.TlsTermination == "server" || tun.TlsTermination == "server-tls" {
-				if err := manager.manageCertWithLimit(context.Background(), domainName); err != nil {
-					log.Println("CertMagic error at startup")
-					log.Println(err)
-				}
+				wg.Add(1)
+				go func(domainName string) {
+					defer wg.Done()
+					ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+					defer cancel()
+					if err := manager.manageCertWithLimit(ctx, domainName); err != nil {
+						log.Printf("CertMagic error at startup for %s: %v", domainName, err)
+					}
+				}(domainName)
 			}
 		}
+		wg.Wait()
 	}
 
 	return manager
@@ -138,7 +145,9 @@ func (m *TunnelManager) RequestCreateTunnel(tunReq Tunnel) (Tunnel, error) {
 
 	if tunReq.TlsTermination == "server" || tunReq.TlsTermination == "server-tls" {
 		if m.config.autoCerts {
-			err := m.manageCertWithLimit(context.Background(), tunReq.Domain)
+			ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+			err := m.manageCertWithLimit(ctx, tunReq.Domain)
+			cancel()
 			if err != nil {
 				return Tunnel{}, fmt.Errorf("Failed to get cert: %v", err)
 			}

@@ -18,7 +18,8 @@ type Database struct {
 	Tunnels     map[string]Tunnel              `json:"tunnels"`
 	Users       map[string]User                `json:"users"`
 	dnsRequests map[string]namedrop.DNSRequest `json:"dns_requests"`
-	mutex       *sync.Mutex
+	mutex       *sync.RWMutex
+	persistCh   chan struct{}
 }
 
 type TokenData struct {
@@ -79,6 +80,9 @@ func NewDatabase(path string) (*Database, error) {
 		log.Println(err)
 		db = &Database{}
 	}
+	if db == nil {
+		db = &Database{}
+	}
 
 	if db.Tokens == nil {
 		db.Tokens = make(map[string]TokenData)
@@ -96,13 +100,28 @@ func NewDatabase(path string) (*Database, error) {
 		db.dnsRequests = make(map[string]namedrop.DNSRequest)
 	}
 
-	db.mutex = &sync.Mutex{}
-
-	db.mutex.Lock()
-	defer db.mutex.Unlock()
+	db.mutex = &sync.RWMutex{}
+	db.persistCh = make(chan struct{}, 1)
+	go db.persistLoop()
 	db.persist()
 
 	return db, nil
+}
+
+func (d *Database) persistLoop() {
+	for range d.persistCh {
+		d.mutex.RLock()
+		jsonBytes, err := json.MarshalIndent(d, "", "  ")
+		d.mutex.RUnlock()
+
+		if err != nil {
+			log.Printf("Failed to serialize database: %v", err)
+			continue
+		}
+		if err := writeJsonFile(jsonBytes, DBFolderPath+"boringproxy_db.json"); err != nil {
+			log.Printf("Failed to persist database: %v", err)
+		}
+	}
 }
 
 func (d *Database) SetAdminDomain(adminDomain string) {
@@ -114,8 +133,8 @@ func (d *Database) SetAdminDomain(adminDomain string) {
 	d.persist()
 }
 func (d *Database) GetAdminDomain() string {
-	d.mutex.Lock()
-	defer d.mutex.Unlock()
+	d.mutex.RLock()
+	defer d.mutex.RUnlock()
 
 	return d.AdminDomain
 }
@@ -131,8 +150,8 @@ func (d *Database) SetDNSRequest(requestId string, request namedrop.DNSRequest) 
 	//d.persist()
 }
 func (d *Database) GetDNSRequest(requestId string) (namedrop.DNSRequest, error) {
-	d.mutex.Lock()
-	defer d.mutex.Unlock()
+	d.mutex.RLock()
+	defer d.mutex.RUnlock()
 
 	if req, ok := d.dnsRequests[requestId]; ok {
 		return req, nil
@@ -172,8 +191,8 @@ func (d *Database) AddToken(owner, client string) (string, error) {
 }
 
 func (d *Database) GetTokens() map[string]TokenData {
-	d.mutex.Lock()
-	defer d.mutex.Unlock()
+	d.mutex.RLock()
+	defer d.mutex.RUnlock()
 
 	tokens := make(map[string]TokenData)
 
@@ -185,8 +204,8 @@ func (d *Database) GetTokens() map[string]TokenData {
 }
 
 func (d *Database) GetTokenData(token string) (TokenData, bool) {
-	d.mutex.Lock()
-	defer d.mutex.Unlock()
+	d.mutex.RLock()
+	defer d.mutex.RUnlock()
 
 	tokenData, exists := d.Tokens[token]
 
@@ -215,8 +234,8 @@ func (d *Database) DeleteTokenData(token string) {
 }
 
 func (d *Database) GetTunnels() map[string]Tunnel {
-	d.mutex.Lock()
-	defer d.mutex.Unlock()
+	d.mutex.RLock()
+	defer d.mutex.RUnlock()
 
 	tunnels := make(map[string]Tunnel)
 
@@ -228,8 +247,8 @@ func (d *Database) GetTunnels() map[string]Tunnel {
 }
 
 func (d *Database) GetTunnel(domain string) (Tunnel, bool) {
-	d.mutex.Lock()
-	defer d.mutex.Unlock()
+	d.mutex.RLock()
+	defer d.mutex.RUnlock()
 
 	tun, exists := d.Tunnels[domain]
 
@@ -266,8 +285,8 @@ func cloneUser(user User) User {
 }
 
 func (d *Database) GetUsers() map[string]User {
-	d.mutex.Lock()
-	defer d.mutex.Unlock()
+	d.mutex.RLock()
+	defer d.mutex.RUnlock()
 
 	users := make(map[string]User)
 
@@ -279,8 +298,8 @@ func (d *Database) GetUsers() map[string]User {
 }
 
 func (d *Database) GetUser(username string) (User, bool) {
-	d.mutex.Lock()
-	defer d.mutex.Unlock()
+	d.mutex.RLock()
+	defer d.mutex.RUnlock()
 
 	user, exists := d.Users[username]
 
@@ -364,7 +383,8 @@ func (d *Database) DeleteUser(username string) {
 }
 
 func (d *Database) persist() {
-	if err := saveJson(d, DBFolderPath+"boringproxy_db.json"); err != nil {
-		log.Printf("Failed to persist database: %v", err)
+	select {
+	case d.persistCh <- struct{}{}:
+	default:
 	}
 }

@@ -121,7 +121,7 @@ func proxyRequest(w http.ResponseWriter, r *http.Request, tunnel Tunnel, httpCli
 	upstreamAddr := fmt.Sprintf("%s:%d", address, port)
 	upstreamUrl := fmt.Sprintf("http://%s%s", upstreamAddr, r.URL.RequestURI())
 
-	upstreamReq, err := http.NewRequest(r.Method, upstreamUrl, r.Body)
+	upstreamReq, err := http.NewRequestWithContext(r.Context(), r.Method, upstreamUrl, r.Body)
 	if err != nil {
 		errMessage := fmt.Sprintf("%s", err)
 		w.WriteHeader(500)
@@ -147,9 +147,9 @@ func proxyRequest(w http.ResponseWriter, r *http.Request, tunnel Tunnel, httpCli
 	xForwardedFor := remoteHost
 
 	if behindProxy {
-		xForwardedFor := downstreamReqHeaders.Get("X-Forwarded-For")
-		if xForwardedFor != "" {
-			xForwardedFor = xForwardedFor + ", " + remoteHost
+		incomingForwardedFor := downstreamReqHeaders.Get("X-Forwarded-For")
+		if incomingForwardedFor != "" {
+			xForwardedFor = incomingForwardedFor + ", " + remoteHost
 		}
 	}
 
