@@ -3,12 +3,13 @@ package boringproxy
 import (
 	//"errors"
 	"crypto/tls"
-	"fmt"
 	"io"
 	"log"
 	"net"
+	"strconv"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/caddyserver/certmagic"
 )
@@ -24,7 +25,14 @@ func ProxyTcp(conn net.Conn, addr string, port int, useTls bool, certConfig *cer
 
 		tlsConn := tls.Server(conn, tlsConfig)
 
-		tlsConn.Handshake()
+		conn.SetDeadline(time.Now().Add(10 * time.Second))
+		err := tlsConn.Handshake()
+		conn.SetDeadline(time.Time{})
+		if err != nil {
+			log.Printf("TLS handshake error: %v", err)
+			tlsConn.Close()
+			return err
+		}
 		if tlsConn.ConnectionState().NegotiatedProtocol == "acme-tls/1" {
 			tlsConn.Close()
 			return nil
@@ -53,13 +61,20 @@ func handleConnection(conn net.Conn, upstreamAddr string, port int) {
 	var upstreamConn net.Conn
 	var err error
 
+	hostAddr := strings.Trim(addr, "[]")
+	serverName := hostAddr
+	if h, _, splitErr := net.SplitHostPort(hostAddr); splitErr == nil {
+		serverName = h
+	}
+
 	if useTls {
 		tlsConfig := &tls.Config{
-			InsecureSkipVerify: true,
+			ServerName: serverName,
+			MinVersion: tls.VersionTLS12,
 		}
-		upstreamConn, err = tls.Dial("tcp", fmt.Sprintf("%s:%d", addr, port), tlsConfig)
+		upstreamConn, err = tls.Dial("tcp", net.JoinHostPort(hostAddr, strconv.Itoa(port)), tlsConfig)
 	} else {
-		upstreamConn, err = net.Dial("tcp", fmt.Sprintf("%s:%d", addr, port))
+		upstreamConn, err = net.Dial("tcp", net.JoinHostPort(hostAddr, strconv.Itoa(port)))
 	}
 
 	if err != nil {

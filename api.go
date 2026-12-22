@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"net/url"
 	"strconv"
+	"strings"
 )
 
 type Api struct {
@@ -35,6 +36,19 @@ func NewApi(config *Config, db *Database, auth *Auth, tunMan *TunnelManager) *Ap
 }
 
 func (a *Api) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	// Cookie-authenticated state-changing API requests must originate from the
+	// admin origin to prevent CSRF. Header/query auth used by clients is not
+	// vulnerable to browser CSRF.
+	if r.Method != "GET" && r.Method != "HEAD" && r.Method != "OPTIONS" {
+		_, source, err := extractTokenWithSource("access_token", r)
+		if err == nil && source == tokenSourceCookie {
+			if !isSameOriginRequest(r, a.db.GetAdminDomain()) {
+				w.WriteHeader(403)
+				io.WriteString(w, "Cross-site request rejected")
+				return
+			}
+		}
+	}
 	a.mux.ServeHTTP(w, r)
 }
 
@@ -392,18 +406,21 @@ func (a *Api) CreateTunnel(tokenData TokenData, params url.Values) (*Tunnel, err
 	if domain == "" {
 		return nil, errors.New("Invalid domain parameter")
 	}
+	if err := validateDomain(domain); err != nil {
+		return nil, err
+	}
 
 	owner := params.Get("owner")
 	if owner == "" {
 		return nil, errors.New("Invalid owner parameter")
 	}
 
+	caller, _ := a.db.GetUser(tokenData.Owner)
+	callerIsAdmin := caller.IsAdmin
+
 	// Only admins can create tunnels for other users
-	if tokenData.Owner != owner {
-		user, _ := a.db.GetUser(tokenData.Owner)
-		if !user.IsAdmin {
-			return nil, errors.New("Unauthorized")
-		}
+	if tokenData.Owner != owner && !callerIsAdmin {
+		return nil, errors.New("Unauthorized")
 	}
 
 	clientName := params.Get("client-name")
@@ -413,7 +430,7 @@ func (a *Api) CreateTunnel(tokenData TokenData, params url.Values) (*Tunnel, err
 	if clientPortParam != "" {
 		var err error
 		clientPort, err = strconv.Atoi(clientPortParam)
-		if err != nil {
+		if err != nil || clientPort < 1 || clientPort > 65535 {
 			return nil, errors.New("Invalid client-port parameter")
 		}
 	}
@@ -422,13 +439,19 @@ func (a *Api) CreateTunnel(tokenData TokenData, params url.Values) (*Tunnel, err
 	if clientAddr == "" {
 		clientAddr = "127.0.0.1"
 	}
+	if len(clientAddr) > 255 || strings.ContainsAny(clientAddr, " \t\r\n") {
+		return nil, errors.New("Invalid client-addr parameter")
+	}
+	if !callerIsAdmin && !isLoopbackHost(clientAddr) {
+		return nil, errors.New("Non-admin users may only use loopback client addresses")
+	}
 
 	tunnelPort := 0
 	tunnelPortParam := params.Get("tunnel-port")
 	if tunnelPortParam != "" && tunnelPortParam != "Random" {
 		var err error
 		tunnelPort, err = strconv.Atoi(tunnelPortParam)
-		if err != nil {
+		if err != nil || tunnelPort < 1 || tunnelPort > 65535 {
 			return nil, errors.New("Invalid tunnel-port parameter")
 		}
 	}
@@ -459,15 +482,24 @@ func (a *Api) CreateTunnel(tokenData TokenData, params url.Values) (*Tunnel, err
 	sshServerAddr := a.db.GetAdminDomain()
 	sshServerAddrParam := params.Get("ssh-server-addr")
 	if sshServerAddrParam != "" {
+		if !callerIsAdmin {
+			return nil, errors.New("Only admins can override ssh-server-addr")
+		}
+		if len(sshServerAddrParam) > 255 || strings.ContainsAny(sshServerAddrParam, " \t\r\n") {
+			return nil, errors.New("Invalid ssh-server-addr parameter")
+		}
 		sshServerAddr = sshServerAddrParam
 	}
 
 	sshServerPort := a.config.SshServerPort
 	sshServerPortParam := params.Get("ssh-server-port")
 	if sshServerPortParam != "" {
+		if !callerIsAdmin {
+			return nil, errors.New("Only admins can override ssh-server-port")
+		}
 		var err error
 		sshServerPort, err = strconv.Atoi(sshServerPortParam)
-		if err != nil {
+		if err != nil || sshServerPort < 1 || sshServerPort > 65535 {
 			return nil, errors.New("Invalid ssh-server-port parameter")
 		}
 	}
@@ -665,6 +697,10 @@ func (a *Api) DeleteUser(tokenData TokenData, params url.Values) error {
 
 func (a *Api) SetClient(tokenData TokenData, params url.Values, ownerId, clientId string) error {
 
+	if clientId == "" {
+		return errors.New("Invalid client name")
+	}
+
 	if tokenData.Owner != ownerId {
 		user, _ := a.db.GetUser(tokenData.Owner)
 		if !user.IsAdmin {
@@ -672,16 +708,15 @@ func (a *Api) SetClient(tokenData TokenData, params url.Values, ownerId, clientI
 		}
 	}
 
-	// TODO: what if two users try to get then set at the same time?
-	owner, _ := a.db.GetUser(ownerId)
-	owner.Clients[clientId] = DbClient{}
-	a.db.SetUser(ownerId, owner)
-
-	return nil
+	return a.db.SetClient(ownerId, clientId)
 }
 
 func (a *Api) DeleteClient(tokenData TokenData, ownerId, clientId string) error {
 
+	if clientId == "" {
+		return errors.New("Invalid client name")
+	}
+
 	if tokenData.Owner != ownerId {
 		user, _ := a.db.GetUser(tokenData.Owner)
 		if !user.IsAdmin {
@@ -689,9 +724,5 @@ func (a *Api) DeleteClient(tokenData TokenData, ownerId, clientId string) error 
 		}
 	}
 
-	owner, _ := a.db.GetUser(ownerId)
-	delete(owner.Clients, clientId)
-	a.db.SetUser(ownerId, owner)
-
-	return nil
+	return a.db.DeleteClient(ownerId, clientId)
 }

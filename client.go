@@ -42,6 +42,8 @@ type Client struct {
 	certConfig       *certmagic.Config
 	behindProxy      bool
 	pollInterval     int
+	knownHostsPath   string
+	hostKeysMutex    sync.Mutex
 }
 
 type ClientConfig struct {
@@ -143,6 +145,7 @@ func NewClient(config *ClientConfig) (*Client, error) {
 		certConfig:       certConfig,
 		behindProxy:      config.BehindProxy,
 		pollInterval:     config.PollInterval,
+		knownHostsPath:   defaultKnownHostsPath(config.CertDir),
 	}, nil
 }
 
@@ -434,13 +437,17 @@ func (c *Client) BoreTunnel(ctx context.Context, tunnel Tunnel) error {
 // blocks until the connection fails, the listener closes, or ctx is cancelled.
 func (c *Client) runTunnelSession(ctx context.Context, tunnel Tunnel, signer ssh.Signer) error {
 
+	hostKeyCallback, err := c.hostKeyCallbackFor(tunnel)
+	if err != nil {
+		return err
+	}
+
 	config := &ssh.ClientConfig{
 		User: tunnel.Username,
 		Auth: []ssh.AuthMethod{
 			ssh.PublicKeys(signer),
 		},
-		//HostKeyCallback: ssh.FixedHostKey(hostKey),
-		HostKeyCallback: ssh.InsecureIgnoreHostKey(),
+		HostKeyCallback: hostKeyCallback,
 		Timeout:         sshConnectTimeout,
 	}
 

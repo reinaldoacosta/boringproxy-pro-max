@@ -257,6 +257,14 @@ func (d *Database) DeleteTunnel(domain string) {
 	d.persist()
 }
 
+func cloneUser(user User) User {
+	cloned := User{IsAdmin: user.IsAdmin, Clients: make(map[string]DbClient, len(user.Clients))}
+	for k, v := range user.Clients {
+		cloned.Clients[k] = v
+	}
+	return cloned
+}
+
 func (d *Database) GetUsers() map[string]User {
 	d.mutex.Lock()
 	defer d.mutex.Unlock()
@@ -264,7 +272,7 @@ func (d *Database) GetUsers() map[string]User {
 	users := make(map[string]User)
 
 	for k, v := range d.Users {
-		users[k] = v
+		users[k] = cloneUser(v)
 	}
 
 	return users
@@ -280,14 +288,47 @@ func (d *Database) GetUser(username string) (User, bool) {
 		return User{}, false
 	}
 
-	return user, true
+	return cloneUser(user), true
 }
 
 func (d *Database) SetUser(username string, user User) error {
 	d.mutex.Lock()
 	defer d.mutex.Unlock()
 
-	d.Users[username] = user
+	d.Users[username] = cloneUser(user)
+	d.persist()
+
+	return nil
+}
+
+func (d *Database) SetClient(ownerId, clientId string) error {
+	d.mutex.Lock()
+	defer d.mutex.Unlock()
+
+	user, exists := d.Users[ownerId]
+	if !exists {
+		return errors.New("User doesn't exist")
+	}
+	if user.Clients == nil {
+		user.Clients = make(map[string]DbClient)
+	}
+	user.Clients[clientId] = DbClient{}
+	d.Users[ownerId] = user
+	d.persist()
+
+	return nil
+}
+
+func (d *Database) DeleteClient(ownerId, clientId string) error {
+	d.mutex.Lock()
+	defer d.mutex.Unlock()
+
+	user, exists := d.Users[ownerId]
+	if !exists {
+		return errors.New("User doesn't exist")
+	}
+	delete(user.Clients, clientId)
+	d.Users[ownerId] = user
 	d.persist()
 
 	return nil
@@ -323,5 +364,7 @@ func (d *Database) DeleteUser(username string) {
 }
 
 func (d *Database) persist() {
-	saveJson(d, DBFolderPath+"boringproxy_db.json")
+	if err := saveJson(d, DBFolderPath+"boringproxy_db.json"); err != nil {
+		log.Printf("Failed to persist database: %v", err)
+	}
 }

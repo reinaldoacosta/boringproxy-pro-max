@@ -18,9 +18,9 @@
           {{.Message}}
           </p>
           <div class='button-row'>
-            <a href="{{.ConfirmUrl}}">
-              <button class='button red-button'>Confirm</button>
-            </a>
+            <form action="{{.ConfirmUrl}}" method="POST" style="display:inline">
+              <button class='button red-button' type="submit">Confirm</button>
+            </form>
             <a href="{{.CancelUrl}}">
               <button class='button green-button'>Cancel</button>
             </a>

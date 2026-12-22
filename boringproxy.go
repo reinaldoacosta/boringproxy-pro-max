@@ -70,6 +70,8 @@ func Listen() {
 		log.Fatal(err)
 	}
 
+	auth := NewAuth(db)
+
 	namedropClient := namedrop.NewClient(db, db.GetAdminDomain(), "takingnames.io/namedrop")
 
 	var ip string
@@ -160,7 +162,7 @@ func Listen() {
 	if *printLogin {
 		for token, tokenData := range db.GetTokens() {
 			if tokenData.Owner == "admin" && tokenData.Client == "" {
-				printLoginInfo(token, db.GetAdminDomain(), *httpsPort)
+				printLoginInfo(token, db.GetAdminDomain(), *httpsPort, auth)
 				break
 			}
 		}
@@ -174,8 +176,6 @@ func Listen() {
 	}
 
 	tunMan := NewTunnelManager(config, db, certConfig)
-
-	auth := NewAuth(db)
 
 	api := NewApi(config, db, auth, tunMan)
 
@@ -277,7 +277,10 @@ func Listen() {
 				tokens := db.GetTokens()
 				for token, tokenData := range tokens {
 					if tokenData.Owner == "admin" {
-						url = url + "/login?access_token=" + token
+						code, codeErr := auth.CreateLoginCode(token)
+						if codeErr == nil {
+							url = url + "/login?code=" + code
+						}
 						break
 					}
 				}
@@ -311,7 +314,13 @@ func Listen() {
 	go func() {
 
 		if *allowHttp {
-			if err := http.ListenAndServe(fmt.Sprintf(":%d", *httpPort), nil); err != nil {
+			plainServer := &http.Server{
+				Addr:              fmt.Sprintf(":%d", *httpPort),
+				Handler:           http.DefaultServeMux,
+				ReadHeaderTimeout: 30 * time.Second,
+				IdleTimeout:       120 * time.Second,
+			}
+			if err := plainServer.ListenAndServe(); err != nil {
 				log.Fatalf("ListenAndServe error: %v", err)
 			}
 		} else {
@@ -320,14 +329,29 @@ func Listen() {
 				http.Redirect(w, r, url, http.StatusMovedPermanently)
 			}
 
-			if err := http.ListenAndServe(fmt.Sprintf(":%d", *httpPort), http.HandlerFunc(redirectTLS)); err != nil {
+			redirectServer := &http.Server{
+				Addr:              fmt.Sprintf(":%d", *httpPort),
+				Handler:           http.HandlerFunc(redirectTLS),
+				ReadHeaderTimeout: 30 * time.Second,
+				IdleTimeout:       120 * time.Second,
+			}
+			if err := redirectServer.ListenAndServe(); err != nil {
 				log.Fatalf("ListenAndServe error: %v", err)
 			}
 		}
 
 	}()
 
-	go http.Serve(tlsListener, nil)
+	tlsHttpServer := &http.Server{
+		Handler:           http.DefaultServeMux,
+		ReadHeaderTimeout: 30 * time.Second,
+		IdleTimeout:       120 * time.Second,
+	}
+	go func() {
+		if err := tlsHttpServer.Serve(tlsListener); err != nil && err != http.ErrServerClosed {
+			log.Printf("HTTPS server error: %v", err)
+		}
+	}()
 
 	listener, err := net.Listen("tcp", fmt.Sprintf(":%d", *httpsPort))
 	if err != nil {
@@ -349,17 +373,20 @@ func Listen() {
 
 func (p *Server) handleConnection(clientConn net.Conn, certConfig *certmagic.Config) {
 
+	clientConn.SetReadDeadline(time.Now().Add(10 * time.Second))
 	clientHello, clientReader, err := peekClientHello(clientConn)
 	if err != nil {
 		log.Println("peekClientHello error", err)
+		clientConn.Close()
 		return
 	}
+	clientConn.SetReadDeadline(time.Time{})
 
 	passConn := NewProxyConn(clientConn, clientReader)
 
 	tunnel, exists := p.db.GetTunnel(clientHello.ServerName)
 
-	if exists && (tunnel.TlsTermination == "client" || tunnel.TlsTermination == "passthrough") || tunnel.TlsTermination == "client-tls" {
+	if exists && (tunnel.TlsTermination == "client" || tunnel.TlsTermination == "passthrough" || tunnel.TlsTermination == "client-tls") {
 		p.passthroughRequest(passConn, tunnel)
 	} else if exists && tunnel.TlsTermination == "server-tls" {
 		useTls := true
@@ -374,6 +401,7 @@ func (p *Server) handleConnection(clientConn net.Conn, certConfig *certmagic.Con
 }
 
 func (p *Server) passthroughRequest(conn net.Conn, tunnel Tunnel) {
+	defer conn.Close()
 
 	upstreamAddr := fmt.Sprintf("localhost:%d", tunnel.TunnelPort)
 	upstreamConn, err := net.Dial("tcp", upstreamAddr)
@@ -442,12 +470,17 @@ func prompt(promptText string) string {
 	return strings.TrimSpace(text)
 }
 
-func printLoginInfo(token, adminDomain string, httpsPort int) {
+func printLoginInfo(token, adminDomain string, httpsPort int, auth *Auth) {
+	code, err := auth.CreateLoginCode(token)
+	if err != nil {
+		log.Printf("Failed to create login code: %v", err)
+		return
+	}
 	var url string
 	if httpsPort != 443 {
-		url = fmt.Sprintf("https://%s:%d/login?access_token=%s", adminDomain, httpsPort, token)
+		url = fmt.Sprintf("https://%s:%d/login?code=%s", adminDomain, httpsPort, code)
 	} else {
-		url = fmt.Sprintf("https://%s/login?access_token=%s", adminDomain, token)
+		url = fmt.Sprintf("https://%s/login?code=%s", adminDomain, code)
 	}
 	log.Println(fmt.Sprintf("Admin login link: %s", url))
 	qrterminal.GenerateHalfBlock(url, qrterminal.L, os.Stdout)

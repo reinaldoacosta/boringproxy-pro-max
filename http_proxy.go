@@ -1,16 +1,97 @@
 package boringproxy
 
 import (
+	"crypto/subtle"
 	"fmt"
 	"io"
 	"net"
 	"net/http"
+	"sync"
 	"time"
 )
 
+const (
+	basicAuthMaxFailures   = 10
+	basicAuthFailureWindow = time.Minute
+	basicAuthBlockDuration = time.Minute
+)
+
+type basicAuthFailureState struct {
+	failures     int
+	windowStart  time.Time
+	blockedUntil time.Time
+}
+
+var basicAuthFailures = struct {
+	sync.Mutex
+	entries map[string]*basicAuthFailureState
+}{entries: make(map[string]*basicAuthFailureState)}
+
+func basicAuthBlocked(ip string) bool {
+	basicAuthFailures.Lock()
+	defer basicAuthFailures.Unlock()
+
+	now := time.Now()
+	state, ok := basicAuthFailures.entries[ip]
+	if !ok {
+		return false
+	}
+	if now.Before(state.blockedUntil) {
+		return true
+	}
+	if now.Sub(state.windowStart) > basicAuthFailureWindow {
+		delete(basicAuthFailures.entries, ip)
+		return false
+	}
+	return false
+}
+
+func recordBasicAuthFailure(ip string) {
+	basicAuthFailures.Lock()
+	defer basicAuthFailures.Unlock()
+
+	now := time.Now()
+	if len(basicAuthFailures.entries) > 10000 {
+		for key, state := range basicAuthFailures.entries {
+			if now.Sub(state.windowStart) > basicAuthFailureWindow && now.After(state.blockedUntil) {
+				delete(basicAuthFailures.entries, key)
+			}
+		}
+	}
+
+	state, ok := basicAuthFailures.entries[ip]
+	if !ok || now.Sub(state.windowStart) > basicAuthFailureWindow {
+		state = &basicAuthFailureState{windowStart: now}
+		basicAuthFailures.entries[ip] = state
+	}
+	state.failures++
+	if state.failures >= basicAuthMaxFailures {
+		state.blockedUntil = now.Add(basicAuthBlockDuration)
+		state.failures = 0
+		state.windowStart = now
+	}
+}
+
+func clearBasicAuthFailures(ip string) {
+	basicAuthFailures.Lock()
+	defer basicAuthFailures.Unlock()
+	delete(basicAuthFailures.entries, ip)
+}
+
 func proxyRequest(w http.ResponseWriter, r *http.Request, tunnel Tunnel, httpClient *http.Client, address string, port int, behindProxy bool) {
 
+	remoteHost := r.RemoteAddr
+	if h, _, err := net.SplitHostPort(r.RemoteAddr); err == nil {
+		remoteHost = h
+	}
+
 	if tunnel.AuthUsername != "" || tunnel.AuthPassword != "" {
+		if basicAuthBlocked(remoteHost) {
+			w.Header().Set("Retry-After", "60")
+			w.WriteHeader(http.StatusTooManyRequests)
+			return
+		}
+
 		username, password, ok := r.BasicAuth()
 		if !ok {
 			w.Header()["WWW-Authenticate"] = []string{"Basic"}
@@ -18,16 +99,24 @@ func proxyRequest(w http.ResponseWriter, r *http.Request, tunnel Tunnel, httpCli
 			return
 		}
 
-		if username != tunnel.AuthUsername || password != tunnel.AuthPassword {
+		userOK := subtle.ConstantTimeCompare([]byte(username), []byte(tunnel.AuthUsername))
+		passOK := subtle.ConstantTimeCompare([]byte(password), []byte(tunnel.AuthPassword))
+		if userOK&passOK != 1 {
+			recordBasicAuthFailure(remoteHost)
 			w.Header()["WWW-Authenticate"] = []string{"Basic"}
 			w.WriteHeader(401)
-			// TODO: should probably use a better form of rate limiting
-			time.Sleep(2 * time.Second)
 			return
 		}
+		clearBasicAuthFailures(remoteHost)
 	}
 
 	downstreamReqHeaders := r.Header.Clone()
+
+	// Do not leak tunnel basic-auth credentials to the upstream service.
+	if tunnel.AuthUsername != "" || tunnel.AuthPassword != "" {
+		downstreamReqHeaders.Del("Authorization")
+		downstreamReqHeaders.Del("Proxy-Authorization")
+	}
 
 	upstreamAddr := fmt.Sprintf("%s:%d", address, port)
 	upstreamUrl := fmt.Sprintf("http://%s%s", upstreamAddr, r.URL.RequestURI())
@@ -54,14 +143,6 @@ func proxyRequest(w http.ResponseWriter, r *http.Request, tunnel Tunnel, httpCli
 	upstreamReq.Header["X-Forwarded-Proto"] = []string{scheme}
 
 	upstreamReq.Header["X-Forwarded-Host"] = []string{r.Host}
-
-	remoteHost, _, err := net.SplitHostPort(r.RemoteAddr)
-	if err != nil {
-		errMessage := fmt.Sprintf("%s", err)
-		w.WriteHeader(500)
-		io.WriteString(w, errMessage)
-		return
-	}
 
 	xForwardedFor := remoteHost
 

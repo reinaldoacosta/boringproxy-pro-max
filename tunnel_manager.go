@@ -8,22 +8,32 @@ import (
 	"encoding/pem"
 	"errors"
 	"fmt"
-	"github.com/caddyserver/certmagic"
-	"golang.org/x/crypto/ssh"
 	"io/ioutil"
 	"log"
 	"os"
 	"os/user"
 	"strings"
 	"sync"
+	"time"
+
+	"github.com/caddyserver/certmagic"
+	"golang.org/x/crypto/ssh"
+)
+
+const (
+	certRequestCooldown       = 30 * time.Second
+	maxConcurrentCertRequests = 4
 )
 
 type TunnelManager struct {
-	config     *Config
-	db         *Database
-	mutex      *sync.Mutex
-	certConfig *certmagic.Config
-	user       *user.User
+	config          *Config
+	db              *Database
+	mutex           *sync.Mutex
+	certConfig      *certmagic.Config
+	user            *user.User
+	certMutex       sync.Mutex
+	lastCertAttempt map[string]time.Time
+	certSem         chan struct{}
 }
 
 func NewTunnelManager(config *Config, db *Database, certConfig *certmagic.Config) *TunnelManager {
@@ -33,11 +43,21 @@ func NewTunnelManager(config *Config, db *Database, certConfig *certmagic.Config
 		log.Fatalf("Unable to get current user: %v", err)
 	}
 
+	mutex := &sync.Mutex{}
+	manager := &TunnelManager{
+		config:          config,
+		db:              db,
+		mutex:           mutex,
+		certConfig:      certConfig,
+		user:            user,
+		lastCertAttempt: make(map[string]time.Time),
+		certSem:         make(chan struct{}, maxConcurrentCertRequests),
+	}
+
 	if config.autoCerts {
 		for domainName, tun := range db.GetTunnels() {
 			if tun.TlsTermination == "server" || tun.TlsTermination == "server-tls" {
-				err = certConfig.ManageSync(context.Background(), []string{domainName})
-				if err != nil {
+				if err := manager.manageCertWithLimit(context.Background(), domainName); err != nil {
 					log.Println("CertMagic error at startup")
 					log.Println(err)
 				}
@@ -45,12 +65,54 @@ func NewTunnelManager(config *Config, db *Database, certConfig *certmagic.Config
 		}
 	}
 
-	mutex := &sync.Mutex{}
-	return &TunnelManager{config, db, mutex, certConfig, user}
+	return manager
+}
+
+// manageCertWithLimit validates that certificate issuance for a domain is
+// rate-limited and concurrency-limited, mitigating ACME quota abuse.
+func (m *TunnelManager) manageCertWithLimit(ctx context.Context, domain string) error {
+	now := time.Now()
+
+	m.certMutex.Lock()
+	if last, ok := m.lastCertAttempt[domain]; ok && now.Sub(last) < certRequestCooldown {
+		m.certMutex.Unlock()
+		return errors.New("Certificate request rate limited")
+	}
+	if len(m.lastCertAttempt) > 1024 {
+		for d, t := range m.lastCertAttempt {
+			if now.Sub(t) > time.Hour {
+				delete(m.lastCertAttempt, d)
+			}
+		}
+	}
+	m.lastCertAttempt[domain] = now
+	m.certMutex.Unlock()
+
+	select {
+	case m.certSem <- struct{}{}:
+		defer func() { <-m.certSem }()
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+
+	return m.certConfig.ManageSync(ctx, []string{domain})
 }
 
 func (m *TunnelManager) GetTunnels() map[string]Tunnel {
 	return m.db.GetTunnels()
+}
+
+func (m *TunnelManager) checkTunnelConflict(tunReq Tunnel) error {
+	for _, tun := range m.db.GetTunnels() {
+		if tunReq.Domain == tun.Domain {
+			return errors.New("Tunnel domain already in use")
+		}
+
+		if tunReq.TunnelPort != 0 && tunReq.TunnelPort == tun.TunnelPort {
+			return errors.New("Tunnel port already in use")
+		}
+	}
+	return nil
 }
 
 func (m *TunnelManager) RequestCreateTunnel(tunReq Tunnel) (Tunnel, error) {
@@ -58,16 +120,27 @@ func (m *TunnelManager) RequestCreateTunnel(tunReq Tunnel) (Tunnel, error) {
 	if tunReq.Domain == "" {
 		return Tunnel{}, errors.New("Domain required")
 	}
+	if err := validateDomain(tunReq.Domain); err != nil {
+		return Tunnel{}, err
+	}
 
 	if tunReq.Owner == "" {
 		return Tunnel{}, errors.New("Owner required")
 	}
 
+	if tunReq.TunnelPort != 0 && (tunReq.TunnelPort < 1 || tunReq.TunnelPort > 65535) {
+		return Tunnel{}, errors.New("Invalid tunnel port")
+	}
+
+	if err := m.checkTunnelConflict(tunReq); err != nil {
+		return Tunnel{}, err
+	}
+
 	if tunReq.TlsTermination == "server" || tunReq.TlsTermination == "server-tls" {
 		if m.config.autoCerts {
-			err := m.certConfig.ManageSync(context.Background(), []string{tunReq.Domain})
+			err := m.manageCertWithLimit(context.Background(), tunReq.Domain)
 			if err != nil {
-				return Tunnel{}, errors.New("Failed to get cert")
+				return Tunnel{}, fmt.Errorf("Failed to get cert: %v", err)
 			}
 		}
 	}
@@ -83,14 +156,8 @@ func (m *TunnelManager) RequestCreateTunnel(tunReq Tunnel) (Tunnel, error) {
 		}
 	}
 
-	for _, tun := range m.db.GetTunnels() {
-		if tunReq.Domain == tun.Domain {
-			return Tunnel{}, errors.New("Tunnel domain already in use")
-		}
-
-		if tunReq.TunnelPort == tun.TunnelPort {
-			return Tunnel{}, errors.New("Tunnel port already in use")
-		}
+	if err := m.checkTunnelConflict(tunReq); err != nil {
+		return Tunnel{}, err
 	}
 
 	privKey, err := m.addToAuthorizedKeys(tunReq.Domain, tunReq.TunnelPort, tunReq.AllowExternalTcp)
@@ -134,7 +201,8 @@ func (m *TunnelManager) DeleteTunnel(domain string) error {
 	outLines := []string{}
 
 	for _, line := range lines {
-		if strings.Contains(line, tunnelId) {
+		fields := strings.Fields(line)
+		if len(fields) > 0 && fields[len(fields)-1] == tunnelId {
 			continue
 		}
 
@@ -201,7 +269,7 @@ func (m *TunnelManager) addToAuthorizedKeys(domain string, port int, allowExtern
 		bindAddr = "0.0.0.0"
 	}
 
-	options := fmt.Sprintf(`command="echo This key permits tunnels only",permitopen="fakehost:1",permitlisten="%s:%d"`, bindAddr, port)
+	options := fmt.Sprintf(`no-pty,no-agent-forwarding,no-X11-forwarding,no-user-rc,command="echo This key permits tunnels only",permitopen="fakehost:1",permitlisten="%s:%d"`, bindAddr, port)
 
 	tunnelId := fmt.Sprintf("boringproxy-%s-%d", domain, port)
 
@@ -230,7 +298,7 @@ func (m *TunnelManager) addToAuthorizedKeys(domain string, port int, allowExtern
 // Public key is encoded in the format for inclusion in an OpenSSH authorized_keys file.
 // Private Key generated is PEM encoded
 func MakeSSHKeyPair() (string, string, error) {
-	privateKey, err := rsa.GenerateKey(rand.Reader, 1024)
+	privateKey, err := rsa.GenerateKey(rand.Reader, 4096)
 	if err != nil {
 		return "", "", err
 	}

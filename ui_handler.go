@@ -77,6 +77,13 @@ func (h *WebUiHandler) handleWebUiRequest(w http.ResponseWriter, r *http.Request
 		return
 	}
 
+	// Login must be reachable before authentication (it exchanges a login code
+	// or token POSTed from the login form for a session cookie).
+	if r.URL.Path == "/login" {
+		h.handleLogin(w, r)
+		return
+	}
+
 	token, err := extractToken("access_token", r)
 	if err != nil {
 		h.sendLoginPage(w, r, 401)
@@ -95,6 +102,14 @@ func (h *WebUiHandler) handleWebUiRequest(w http.ResponseWriter, r *http.Request
 		return
 	}
 
+	if r.Method != "GET" && r.Method != "HEAD" {
+		if !isSameOriginRequest(r, h.db.GetAdminDomain()) {
+			w.WriteHeader(403)
+			h.alertDialog(w, r, "Cross-site request rejected", "/tunnels")
+			return
+		}
+	}
+
 	user, _ := h.db.GetUser(tokenData.Owner)
 
 	tunnels := h.api.GetTunnels(tokenData)
@@ -104,14 +119,17 @@ func (h *WebUiHandler) handleWebUiRequest(w http.ResponseWriter, r *http.Request
 	}
 
 	switch r.URL.Path {
-	case "/login":
-		h.handleLogin(w, r)
 	case "/users":
 		h.handleUsers(w, r, tokenData, user)
 
 	case "/confirm-delete-user":
 		h.confirmDeleteUser(w, r)
 	case "/delete-user":
+		if r.Method != "POST" {
+			w.WriteHeader(405)
+			h.alertDialog(w, r, "Invalid method for delete-user", "/users")
+			return
+		}
 		h.deleteUser(w, r, tokenData)
 	case "/logo.png":
 
@@ -186,6 +204,11 @@ func (h *WebUiHandler) handleWebUiRequest(w http.ResponseWriter, r *http.Request
 		}
 
 	case "/delete-tunnel":
+		if r.Method != "POST" {
+			w.WriteHeader(405)
+			h.alertDialog(w, r, "Invalid method for delete-tunnel", "/tunnels")
+			return
+		}
 
 		r.ParseForm()
 
@@ -216,8 +239,18 @@ func (h *WebUiHandler) handleWebUiRequest(w http.ResponseWriter, r *http.Request
 		r.ParseForm()
 
 		owner := r.Form.Get("owner")
+		if owner != tokenData.Owner && !user.IsAdmin {
+			w.WriteHeader(403)
+			h.alertDialog(w, r, "Unauthorized", "/tokens")
+			return
+		}
 
-		addTokenUser, _ := h.db.GetUser(owner)
+		addTokenUser, exists := h.db.GetUser(owner)
+		if !exists {
+			w.WriteHeader(404)
+			h.alertDialog(w, r, "User doesn't exist", "/tokens")
+			return
+		}
 
 		templateData := struct {
 			Owner string
@@ -240,10 +273,20 @@ func (h *WebUiHandler) handleWebUiRequest(w http.ResponseWriter, r *http.Request
 	case "/confirm-delete-token":
 		h.confirmDeleteToken(w, r)
 	case "/delete-token":
+		if r.Method != "POST" {
+			w.WriteHeader(405)
+			h.alertDialog(w, r, "Invalid method for delete-token", "/tokens")
+			return
+		}
 		h.deleteToken(w, r, tokenData)
 	case "/confirm-delete-client":
 		h.confirmDeleteClient(w, r)
 	case "/delete-client":
+		if r.Method != "POST" {
+			w.WriteHeader(405)
+			h.alertDialog(w, r, "Invalid method for delete-client", "/clients")
+			return
+		}
 		h.deleteClient(w, r, tokenData)
 	case "/confirm-logout":
 
@@ -262,11 +305,19 @@ func (h *WebUiHandler) handleWebUiRequest(w http.ResponseWriter, r *http.Request
 		}
 
 	case "/logout":
+		if r.Method != "POST" {
+			w.WriteHeader(405)
+			h.alertDialog(w, r, "Invalid method for logout", "/")
+			return
+		}
 		cookie := &http.Cookie{
 			Name:     "access_token",
 			Value:    "",
+			Path:     "/",
 			Secure:   true,
 			HttpOnly: true,
+			SameSite: http.SameSiteStrictMode,
+			MaxAge:   -1,
 		}
 		http.SetCookie(w, cookie)
 		http.Redirect(w, r, "/tunnels", 303)
@@ -358,12 +409,21 @@ func (h *WebUiHandler) handleTokens(w http.ResponseWriter, r *http.Request, user
 		}
 
 		qrCodes := make(map[string]template.URL)
+		loginLinks := make(map[string]string)
 		for token := range tokens {
 			adminDomain := h.db.GetAdminDomain()
-			loginUrl := fmt.Sprintf("https://%s/login?access_token=%s", adminDomain, token)
+			code, err := h.auth.CreateLoginCode(token)
+			if err != nil {
+				w.WriteHeader(500)
+				h.alertDialog(w, r, err.Error(), "/tokens")
+				return
+			}
+			loginLink := fmt.Sprintf("/login?code=%s", code)
+			loginLinks[token] = loginLink
+			loginUrl := fmt.Sprintf("https://%s%s", adminDomain, loginLink)
 
 			var png []byte
-			png, err := qrcode.Encode(loginUrl, qrcode.Medium, 256)
+			png, err = qrcode.Encode(loginUrl, qrcode.Medium, 256)
 			if err != nil {
 				w.WriteHeader(500)
 				h.alertDialog(w, r, err.Error(), "/tokens")
@@ -375,15 +435,17 @@ func (h *WebUiHandler) handleTokens(w http.ResponseWriter, r *http.Request, user
 		}
 
 		templateData := struct {
-			Tokens  map[string]TokenData
-			User    User
-			Users   map[string]User
-			QrCodes map[string]template.URL
+			Tokens     map[string]TokenData
+			User       User
+			Users      map[string]User
+			QrCodes    map[string]template.URL
+			LoginLinks map[string]string
 		}{
-			Tokens:  tokens,
-			User:    user,
-			Users:   users,
-			QrCodes: qrCodes,
+			Tokens:     tokens,
+			User:       user,
+			Users:      users,
+			QrCodes:    qrCodes,
+			LoginLinks: loginLinks,
 		}
 
 		err := h.tmpl.ExecuteTemplate(w, "tokens.tmpl", templateData)
@@ -468,39 +530,67 @@ func (h *WebUiHandler) handleClients(w http.ResponseWriter, r *http.Request, use
 		return
 	}
 }
+func (h *WebUiHandler) setLoginCookie(w http.ResponseWriter, token string) {
+	cookie := &http.Cookie{
+		Name:     "access_token",
+		Value:    token,
+		Path:     "/",
+		Secure:   true,
+		HttpOnly: true,
+		MaxAge:   86400 * 365,
+		SameSite: http.SameSiteStrictMode,
+	}
+	http.SetCookie(w, cookie)
+}
+
 func (h *WebUiHandler) handleLogin(w http.ResponseWriter, r *http.Request) {
+
+	r.ParseForm()
+
+	if r.Method == "POST" {
+		if !isSameOriginRequest(r, h.db.GetAdminDomain()) {
+			w.WriteHeader(403)
+			w.Write([]byte("Cross-site request rejected"))
+			return
+		}
+
+		token := r.Form.Get("access_token")
+		if token == "" {
+			w.WriteHeader(400)
+			w.Write([]byte("Token required for login"))
+			return
+		}
+
+		if !h.auth.Authorized(token) {
+			h.sendLoginPage(w, r, 403)
+			return
+		}
+
+		h.setLoginCookie(w, token)
+		http.Redirect(w, r, "/tunnels", 303)
+		return
+	}
 
 	if r.Method != "GET" {
 		w.WriteHeader(405)
 		w.Write([]byte("Invalid method for login"))
-	}
-
-	r.ParseForm()
-
-	tokenList, ok := r.Form["access_token"]
-
-	if !ok {
-		w.WriteHeader(400)
-		w.Write([]byte("Token required for login"))
 		return
 	}
 
-	token := tokenList[0]
+	code := r.Form.Get("code")
+	if code == "" {
+		h.sendLoginPage(w, r, 400)
+		return
+	}
 
-	if h.auth.Authorized(token) {
-		cookie := &http.Cookie{
-			Name:     "access_token",
-			Value:    token,
-			Secure:   true,
-			HttpOnly: true,
-			MaxAge:   86400 * 365,
-		}
-		http.SetCookie(w, cookie)
-		http.Redirect(w, r, "/tunnels", 303)
-	} else {
+	token, ok := h.auth.ConsumeLoginCode(code)
+	if !ok {
 		h.sendLoginPage(w, r, 403)
 		return
 	}
+
+	h.setLoginCookie(w, token)
+	http.Redirect(w, r, "/tunnels", 303)
 }
 
 func (h *WebUiHandler) handleTunnels(w http.ResponseWriter, r *http.Request, tokenData TokenData, user User) {
