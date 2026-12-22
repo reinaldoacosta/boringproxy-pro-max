@@ -467,7 +467,7 @@ func setAdminDomain(certConfig *certmagic.Config, db *Database, namedropClient *
 		}
 
 		qrterminal.GenerateHalfBlock(namedropLink, qrterminal.L, os.Stdout)
-		fmt.Println("Use the link below or scan the QR code above to select an admin domain:\n")
+		fmt.Println("Use the link below or scan the QR code above to select an admin domain:")
 		fmt.Printf("%s\n\n", namedropLink)
 
 	default:
