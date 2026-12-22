@@ -19,15 +19,11 @@ import (
 	"github.com/caddyserver/certmagic"
 	"github.com/mdp/qrterminal/v3"
 	"github.com/quic-go/quic-go/http3"
-
-	"github.com/takingnames/namedrop-go"
 )
 
 type Config struct {
-	TunnelPort     int    `json:"tunnel_port"`
-	PublicIp       string `json:"public_ip"`
-	namedropClient *namedrop.Client
-	autoCerts      bool
+	TunnelPort int `json:"tunnel_port"`
+	autoCerts  bool
 }
 
 type SmtpConfig struct {
@@ -47,7 +43,6 @@ func Listen() {
 	httpPort := flagSet.Int("http-port", 80, "HTTP (insecure) port")
 	httpsPort := flagSet.Int("https-port", 443, "HTTPS (secure) port")
 	allowHttp := flagSet.Bool("allow-http", false, "Allow unencrypted (HTTP) requests")
-	publicIp := flagSet.String("public-ip", "", "Public IP")
 	behindProxy := flagSet.Bool("behind-proxy", false, "Whether we're running behind another reverse proxy")
 	acmeEmail := flagSet.String("acme-email", "", "Email for ACME (ie Let's Encrypt)")
 	acmeUseStaging := flagSet.Bool("acme-use-staging", false, "Use ACME (ie Let's Encrypt) staging servers")
@@ -66,29 +61,6 @@ func Listen() {
 	}
 
 	auth := NewAuth(db)
-
-	namedropClient := namedrop.NewClient(db, db.GetAdminDomain(), "takingnames.io/namedrop")
-
-	var ip string
-
-	if *publicIp != "" {
-		ip = *publicIp
-	} else {
-		ip, err = namedropClient.GetPublicIp()
-		if err != nil {
-			fmt.Printf("WARNING: Failed to determine public IP: %s\n", err.Error())
-		}
-	}
-
-	err = namedrop.CheckPublicAddress(ip, *httpPort)
-	if err != nil {
-		fmt.Printf("WARNING: Failed to access %s:%d from the internet\n", ip, *httpPort)
-	}
-
-	err = namedrop.CheckPublicAddress(ip, *httpsPort)
-	if err != nil {
-		fmt.Printf("WARNING: Failed to access %s:%d from the internet\n", ip, *httpsPort)
-	}
 
 	autoCerts := true
 	if *httpPort != 80 || *httpsPort != 443 {
@@ -165,10 +137,8 @@ func Listen() {
 	}
 
 	config := &Config{
-		TunnelPort:     *tunnelPort,
-		PublicIp:       ip,
-		namedropClient: namedropClient,
-		autoCerts:      autoCerts,
+		TunnelPort: *tunnelPort,
+		autoCerts:  autoCerts,
 	}
 
 	tunMan := NewTunnelManager(config, db, certConfig)
@@ -184,19 +154,18 @@ func Listen() {
 	httpListener := NewPassthroughListener()
 
 	p := &Server{
-		config:         config,
-		db:             db,
-		tunMan:         tunMan,
-		sessions:       sessions,
-		metrics:        metrics,
-		behindProxy:    *behindProxy,
-		certConfig:     certConfig,
-		auth:           auth,
-		api:            api,
-		webUi:          webUiHandler,
-		httpListener:   httpListener,
-		namedropClient: namedropClient,
-		autoCerts:      autoCerts,
+		config:       config,
+		db:           db,
+		tunMan:       tunMan,
+		sessions:     sessions,
+		metrics:      metrics,
+		behindProxy:  *behindProxy,
+		certConfig:   certConfig,
+		auth:         auth,
+		api:          api,
+		webUi:        webUiHandler,
+		httpListener: httpListener,
+		autoCerts:    autoCerts,
 	}
 
 	mux := http.NewServeMux()
@@ -368,9 +337,4 @@ func printLoginInfo(token, adminDomain string, httpsPort int, auth *Auth) {
 	log.Printf("Admin token: %s", token)
 	log.Printf("Admin login link: %s", loginURL)
 	qrterminal.GenerateHalfBlock(loginURL, qrterminal.L, os.Stdout)
-}
-
-// Taken from https://stackoverflow.com/a/48519490/943814
-func IsIPv4(address string) bool {
-	return strings.Count(address, ":") < 2
 }

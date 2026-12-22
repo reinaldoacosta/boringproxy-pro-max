@@ -10,8 +10,6 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
-
-	"github.com/takingnames/namedrop-go"
 )
 
 type Database struct {
@@ -19,7 +17,6 @@ type Database struct {
 	Tokens      map[string]TokenData `json:"tokens"`
 	Tunnels     map[string]Tunnel    `json:"tunnels"`
 	Users       map[string]User      `json:"users"`
-	dnsRequests map[string]namedrop.DNSRequest
 	mutex       *sync.RWMutex
 	folderPath  string
 	persistCh   chan struct{}
@@ -169,10 +166,6 @@ func NewDatabase(path string) (*Database, error) {
 		db.Users = make(map[string]User)
 	}
 
-	if db.dnsRequests == nil {
-		db.dnsRequests = make(map[string]namedrop.DNSRequest)
-	}
-
 	for domain, tun := range db.Tunnels {
 		db.Tunnels[domain] = normalizeTunnel(tun)
 	}
@@ -245,33 +238,6 @@ func (d *Database) SetAdminDomain(adminDomain string) {
 }
 func (d *Database) GetAdminDomain() string {
 	return d.RouteSnapshot().AdminDomain
-}
-
-func (d *Database) SetDNSRequest(requestId string, request namedrop.DNSRequest) {
-	d.mutex.Lock()
-	defer d.mutex.Unlock()
-
-	d.dnsRequests[requestId] = request
-
-	// Not currently persisting because dnsRequests is only stored in
-	// memory. May change in the future.
-	//d.persist()
-}
-func (d *Database) GetDNSRequest(requestId string) (namedrop.DNSRequest, error) {
-	d.mutex.RLock()
-	defer d.mutex.RUnlock()
-
-	if req, ok := d.dnsRequests[requestId]; ok {
-		return req, nil
-	}
-
-	return namedrop.DNSRequest{}, errors.New("No such DNS Request")
-}
-func (d *Database) DeleteDNSRequest(requestId string) {
-	d.mutex.Lock()
-	defer d.mutex.Unlock()
-
-	delete(d.dnsRequests, requestId)
 }
 
 func (d *Database) AddToken(owner, client string) (string, error) {

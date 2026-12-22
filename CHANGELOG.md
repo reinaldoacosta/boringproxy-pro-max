@@ -25,7 +25,6 @@
 
 # v0.8.2
 
-* Integration with [TakingNames.io](https://takingnames.io).
 * Support now available through the [IndieBits forum](https://forum.indiebits.io/).
 * Switch to more traditional HTML UI. Was doing some cool but hacky CSS stuff.
 * Replaced go.rice with embed from stdlib.

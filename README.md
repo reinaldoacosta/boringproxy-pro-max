@@ -166,7 +166,6 @@ boringproxy suppresses quic-go's low-buffer warning by default; set
 | `-https-port` | `443` | Public HTTPS port; also the HTTP/3 UDP port |
 | `-allow-http` | `false` | Serve plain HTTP instead of redirecting to HTTPS |
 | `-tunnel-port` | `443` | QUIC UDP port for connector sessions |
-| `-public-ip` | | Public IP used when checking/creating DNS records |
 | `-db-dir` | | Directory for the JSON database |
 | `-cert-dir` | | Directory for certmagic certificate storage |
 | `-behind-proxy` | `false` | Trust incoming `X-Forwarded-For` from an upstream proxy |

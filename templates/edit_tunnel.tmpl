@@ -35,10 +35,7 @@ Value: {{.VerificationValue}}</pre>
       <form action="/tunnels" method="POST">
         <div class="form-grid">
           <div class="input form-group form-group--full">
-            <p>
-              Enter a domain below, or automatically configure DNS using
-              <a href="/takingnames">TakingNames.io</a>
-            </p>
+            <p>Enter the domain you want to expose below.</p>
             <label for="domain">Domain</label>
             <input type="text" id="domain" name="domain" value="{{$.Domain}}" placeholder="app.example.com" required>
             <input type="hidden" id="tunnel-owner" name="owner" value="{{$.UserId}}">

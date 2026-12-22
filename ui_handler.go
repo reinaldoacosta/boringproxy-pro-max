@@ -331,11 +331,6 @@ func (h *WebUiHandler) handleWebUiRequest(w http.ResponseWriter, r *http.Request
 		message := r.Form.Get("message")
 
 		h.alertDialog(w, r, message, "/")
-	case "/takingnames":
-
-		namedropLink := h.config.namedropClient.DomainRequestLink()
-
-		http.Redirect(w, r, namedropLink, 303)
 	default:
 		if strings.HasPrefix(r.URL.Path, "/tunnels/") {
 
