@@ -29,6 +29,12 @@ func fail(msg string) {
 	os.Exit(1)
 }
 func main() {
+	// quic-go logs a scary warning when the kernel's UDP socket buffer limits
+	// are lower than its 7 MiB target. This is non-fatal; allow opt-in via env.
+	if _, ok := os.LookupEnv("QUIC_GO_DISABLE_RECEIVE_BUFFER_WARNING"); !ok {
+		_ = os.Setenv("QUIC_GO_DISABLE_RECEIVE_BUFFER_WARNING", "true")
+	}
+
 	if len(os.Args) < 2 {
 		fmt.Fprintln(os.Stderr, os.Args[0]+": Need a command")
 		fmt.Printf(usage, os.Args[0])

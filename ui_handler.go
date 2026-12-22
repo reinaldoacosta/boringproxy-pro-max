@@ -58,7 +58,13 @@ type LoginData struct {
 }
 
 func NewWebUiHandler(config *Config, db *Database, api *Api, auth *Auth) *WebUiHandler {
-	tmpl := template.Must(template.ParseFS(fs, "templates/*.tmpl"))
+	funcMap := template.FuncMap{
+		"version":      versionString,
+		"tlsLabel":     tunnelTLSDisplay,
+		"relativeTime": relativeTimeString,
+		"tunnelName":   tunnelDisplayName,
+	}
+	tmpl := template.Must(template.New("").Funcs(funcMap).ParseFS(fs, "templates/*.tmpl"))
 	return &WebUiHandler{
 		config:          config,
 		db:              db,
@@ -137,7 +143,7 @@ func (h *WebUiHandler) handleWebUiRequest(w http.ResponseWriter, r *http.Request
 		w.Write(logoPngBytes)
 
 	case "/":
-		http.Redirect(w, r, "/tunnels", 303)
+		h.handleDashboard(w, r, tokenData, user)
 	case "/tunnels":
 		h.handleTunnels(w, r, tokenData, user)
 	case "/confirm-delete-tunnel":
@@ -315,7 +321,7 @@ func (h *WebUiHandler) handleWebUiRequest(w http.ResponseWriter, r *http.Request
 			MaxAge:   -1,
 		}
 		http.SetCookie(w, cookie)
-		http.Redirect(w, r, "/tunnels", 303)
+		http.Redirect(w, r, "/", 303)
 	case "/loading":
 		h.handleLoading(w, r)
 	case "/alert":
@@ -431,12 +437,14 @@ func (h *WebUiHandler) handleTokens(w http.ResponseWriter, r *http.Request, user
 
 		templateData := struct {
 			Tokens     map[string]TokenData
+			TokenViews []tokenView
 			User       User
 			Users      map[string]User
 			QrCodes    map[string]template.URL
 			LoginLinks map[string]string
 		}{
 			Tokens:     tokens,
+			TokenViews: buildTokenViews(tokens, qrCodes, loginLinks),
 			User:       user,
 			Users:      users,
 			QrCodes:    qrCodes,
@@ -490,14 +498,20 @@ func (h *WebUiHandler) handleClients(w http.ResponseWriter, r *http.Request, use
 			}
 		}
 
+		var sessions *SessionRegistry
+		if h.api != nil {
+			sessions = h.api.sessions
+		}
 		templateData := struct {
-			User    User
-			Users   map[string]User
-			Clients map[string]DbClient
+			User        User
+			Users       map[string]User
+			Clients     map[string]DbClient
+			ClientViews []clientView
 		}{
-			User:    user,
-			Users:   users,
-			Clients: clients,
+			User:        user,
+			Users:       users,
+			Clients:     clients,
+			ClientViews: buildClientViews(users, sessions),
 		}
 
 		err := h.tmpl.ExecuteTemplate(w, "clients.tmpl", templateData)
@@ -562,7 +576,7 @@ func (h *WebUiHandler) handleLogin(w http.ResponseWriter, r *http.Request) {
 		}
 
 		h.setLoginCookie(w, token)
-		http.Redirect(w, r, "/tunnels", 303)
+		http.Redirect(w, r, "/", 303)
 		return
 	}
 
@@ -585,7 +599,7 @@ func (h *WebUiHandler) handleLogin(w http.ResponseWriter, r *http.Request) {
 	}
 
 	h.setLoginCookie(w, token)
-	http.Redirect(w, r, "/tunnels", 303)
+	http.Redirect(w, r, "/", 303)
 }
 
 func (h *WebUiHandler) handleTunnels(w http.ResponseWriter, r *http.Request, tokenData TokenData, user User) {
@@ -595,13 +609,19 @@ func (h *WebUiHandler) handleTunnels(w http.ResponseWriter, r *http.Request, tok
 		h.handleCreateTunnel(w, r, tokenData)
 	case "GET":
 		tunnels := h.api.GetTunnels(tokenData)
+		var sessions *SessionRegistry
+		if h.api != nil {
+			sessions = h.api.sessions
+		}
 
 		templateData := struct {
-			User    User
-			Tunnels map[string]Tunnel
+			User        User
+			Tunnels     map[string]Tunnel
+			TunnelViews []tunnelView
 		}{
-			User:    user,
-			Tunnels: tunnels,
+			User:        user,
+			Tunnels:     tunnels,
+			TunnelViews: buildTunnelViews(tunnels, sessions),
 		}
 
 		err := h.tmpl.ExecuteTemplate(w, "tunnels.tmpl", templateData)

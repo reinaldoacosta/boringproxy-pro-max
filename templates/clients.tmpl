@@ -1,31 +1,107 @@
 {{ template "header.tmpl" . }}
-<div class='list'>
-  {{range $username, $user := .Users}}
-    {{range $clientName, $client := $user.Clients}}
+<div class="page-header">
+  <div>
+    <h1 class="page-title">Clients</h1>
+    <p class="page-subtitle">Manage connected clients and connector registrations</p>
+  </div>
+</div>
 
-    <div class='list-item'>
-      <span class='client'>{{$clientName}} (Owner: {{$username}})</span>
-      <a href="/confirm-delete-client?owner={{$username}}&client-name={{$clientName}}">
-        <button class='button'>Delete</button>
-      </a>
+<div class="card">
+  <div class="card-header">
+    <div class="card-heading">
+      <div class="card-icon">{{ template "icon_monitor" }}</div>
+      <div>
+        <h2 class="card-title">All Clients</h2>
+        <p class="card-subtitle">Clients registered by users and connectors</p>
+      </div>
     </div>
-
-    {{end}}
-  {{end}}
+  </div>
+  <div class="card-body card-body--flush">
+    {{ if .ClientViews }}
+    <div class="table-wrap">
+      <table class="data-table">
+        <thead>
+          <tr>
+            <th>Name</th>
+            <th>Owner</th>
+            <th>Host</th>
+            <th>Last Seen</th>
+            <th>Status</th>
+            <th style="text-align: right;">Actions</th>
+          </tr>
+        </thead>
+        <tbody>
+          {{ range .ClientViews }}
+          <tr>
+            <td>
+              <div class="table-name">
+                <span class="table-icon {{ if .Online }}green{{ else }}purple{{ end }}">{{ template "icon_monitor" }}</span>
+                <span>{{ .Name }}</span>
+              </div>
+            </td>
+            <td>{{ .Owner }}</td>
+            <td><span class="monospace">{{ .Host }}</span></td>
+            <td class="table-sub" style="margin: 0; font-size: 13px;">{{ .LastSeen }}</td>
+            <td>
+              {{ if .Online }}
+              <span class="badge-status badge-active"><span class="status-dot"></span>Online</span>
+              {{ else }}
+              <span class="badge-status badge-offline"><span class="status-dot"></span>Offline</span>
+              {{ end }}
+            </td>
+            <td>
+              <div class="actions-cell">
+                <a class="icon-action danger" href="/confirm-delete-client?owner={{ .Owner }}&client-name={{ .Name }}" title="Delete client" aria-label="Delete client">
+                  {{ template "icon_trash" }}
+                </a>
+              </div>
+            </td>
+          </tr>
+          {{ end }}
+        </tbody>
+      </table>
+    </div>
+    {{ else }}
+    <div class="empty-state">
+      <strong>No clients yet</strong>
+      Start a connector to register a client, or add one below.
+    </div>
+    {{ end }}
+  </div>
 </div>
 
-<div class='client-adder'>
-  <form action="/clients" method="POST">
-     <label for="client-owner">Owner:</label>
-     <select id="client-owner" name="owner">
-       {{range $username, $user := .Users}}
-       <option value="{{$username}}">{{$username}}</option>
-       {{end}}
-     </select>
-     <label for="client-name">Client Name:</label>
-     <input type="text" name="client-name" required></input>
-     <button class='button' type="submit">Add Client</button>
-  </form>
+<div class="card">
+  <div class="card-header">
+    <div class="card-heading">
+      <div class="card-icon">{{ template "icon_plus" }}</div>
+      <div>
+        <h2 class="card-title">Add Client</h2>
+        <p class="card-subtitle">Pre-register a client name for a user</p>
+      </div>
+    </div>
+  </div>
+  <div class="card-body">
+    <div class="client-adder">
+      <form action="/clients" method="POST">
+        <div class="form-grid">
+          <div class="input form-group">
+            <label for="client-owner">Owner</label>
+            <select id="client-owner" name="owner">
+              {{range $username, $user := .Users}}
+              <option value="{{$username}}">{{$username}}</option>
+              {{end}}
+            </select>
+          </div>
+          <div class="input form-group">
+            <label for="client-name">Client Name</label>
+            <input type="text" id="client-name" name="client-name" placeholder="my-server" required>
+          </div>
+        </div>
+        <div class="form-actions">
+          <button class="button button-primary" type="submit">Add Client</button>
+        </div>
+      </form>
+    </div>
+  </div>
 </div>
-
 {{ template "footer.tmpl" . }}

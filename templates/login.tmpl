@@ -1,21 +1,26 @@
 <!doctype html>
-<html>
+<html lang="en">
   <head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta name="theme-color" content="#0a0c17">
+    <title>Login · boringproxy</title>
+    <link rel="icon" href="/logo.png">
     <style>
       {{ template "styles.tmpl" }}
-      .dialog {
-        display: block;
-      }
     </style>
   </head>
-
-  <body>
-    <div class='dialog'>
-      <div class='dialog__overlay'></div>
-      <form class='dialog__content' action="/login" method="POST">
-         <label for="token">Token:</label>
-         <input type="password" id="token" name="access_token">
-         <button class='button green-button' type="submit">Login</button>
+  <body class="login-page">
+    <div class="login-card">
+      <div class="login-brand">
+        {{ template "icon_brand" }}
+        <h1 class="login-title">Boringproxy</h1>
+        <p class="login-subtitle">Sign in with your admin or account access token</p>
+      </div>
+      <form class="login-form" action="/login" method="POST">
+        <label for="token">Access token</label>
+        <input type="password" id="token" name="access_token" autocomplete="current-password" required autofocus>
+        <button class="button button-primary" type="submit">Login</button>
       </form>
     </div>
   </body>

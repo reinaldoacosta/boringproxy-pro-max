@@ -1,5 +1,25 @@
         </div>
-      </div>
-    </main>
+      </main>
+    </div>
+    <script>
+      (function () {
+        var path = window.location.pathname;
+        var active = "dashboard";
+        if (path === "/tunnels" || path.indexOf("/tunnels/") === 0 || path === "/edit-tunnel") {
+          active = "tunnels";
+        } else if (path.indexOf("/clients") === 0) {
+          active = "clients";
+        } else if (path.indexOf("/tokens") === 0 || path === "/add-token-client") {
+          active = "tokens";
+        } else if (path.indexOf("/users") === 0) {
+          active = "users";
+        }
+        document.querySelectorAll(".nav-item[data-nav]").forEach(function (item) {
+          if (item.getAttribute("data-nav") === active) {
+            item.classList.add("active");
+          }
+        });
+      })();
+    </script>
   </body>
 </html>

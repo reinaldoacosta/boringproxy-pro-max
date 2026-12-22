@@ -1,31 +1,88 @@
 {{ template "header.tmpl" . }}
-<div class='list'>
-  {{range $token, $tokenData := .Tokens}}
-
-  <div class='list-item'>
-    {{ if eq $tokenData.Client "" }}
-    <span class='token'>{{$token}} (Owner: {{$tokenData.Owner}}) (Client: Any)</span>
-    <a href='{{index $.LoginLinks $token}}'>Login link</a>
-    <img class='qr-code' src='{{index $.QrCodes $token}}' width=100 height=100>
-    {{ else }}
-    <span class='token'>{{$token}} (Owner: {{$tokenData.Owner}}) (Client: {{$tokenData.Client}})</span>
-    {{ end }}
-    <a href="/confirm-delete-token?token={{$token}}">
-      <button class='button'>Delete</button>
-    </a>
+<div class="page-header">
+  <div>
+    <h1 class="page-title">Tokens</h1>
+    <p class="page-subtitle">Manage access tokens and client login links</p>
   </div>
-  {{end}}
 </div>
 
-<div class='token-adder'>
-  <form action="/add-token-client" method="POST">
-     <label for="token-owner">Owner:</label>
-     <select id="token-owner" name="owner">
-       {{range $username, $user := .Users}}
-       <option value="{{$username}}">{{$username}}</option>
-       {{end}}
-     </select>
-     <button class='button' type="submit">Add Token</button>
-  </form>
+<div class="card">
+  <div class="card-header">
+    <div class="card-heading">
+      <div class="card-icon">{{ template "icon_key" }}</div>
+      <div>
+        <h2 class="card-title">Access Tokens</h2>
+        <p class="card-subtitle">Tokens authenticate connectors and admin/API access</p>
+      </div>
+    </div>
+  </div>
+  <div class="card-body">
+    {{ if .TokenViews }}
+      {{ range .TokenViews }}
+      <div class="token-card">
+        <div>
+          <span class="token-code">{{ .Token }}</span>
+          <div class="token-card__meta">
+            <span class="pill">{{ template "icon_user_small" }}<span>Owner: {{ .Owner }}</span></span>
+            <span class="pill pill-muted">{{ template "icon_monitor" }}<span>{{ if .Client }}Client: {{ .Client }}{{ else }}Any client{{ end }}</span></span>
+          </div>
+        </div>
+        <div>
+          {{ if not .Client }}
+          <a class="login-link" href="{{ .LoginLink }}">Login link {{ template "icon_chevron_right" }}</a>
+          {{ else }}
+          <span class="table-sub">Client token</span>
+          {{ end }}
+        </div>
+        <div>
+          {{ if not .Client }}
+          <img class="token-card__qr" src="{{ .QRCode }}" alt="Login QR code" width="54" height="54">
+          {{ end }}
+        </div>
+        <div>
+          <a class="icon-action danger" href="/confirm-delete-token?token={{ .Token }}" title="Delete token" aria-label="Delete token">
+            {{ template "icon_trash" }}
+          </a>
+        </div>
+      </div>
+      {{ end }}
+    {{ else }}
+    <div class="empty-state">
+      <strong>No tokens yet</strong>
+      Create a token below for a user.
+    </div>
+    {{ end }}
+  </div>
+</div>
+
+<div class="card">
+  <div class="card-header">
+    <div class="card-heading">
+      <div class="card-icon">{{ template "icon_plus" }}</div>
+      <div>
+        <h2 class="card-title">Create Token</h2>
+        <p class="card-subtitle">Generate a token for a user, optionally limited to one client</p>
+      </div>
+    </div>
+  </div>
+  <div class="card-body">
+    <div class="token-adder">
+      <form action="/add-token-client" method="POST">
+        <div class="form-grid">
+          <div class="input form-group">
+            <label for="token-owner">Owner</label>
+            <select id="token-owner" name="owner">
+              {{range $username, $user := .Users}}
+              <option value="{{$username}}">{{$username}}</option>
+              {{end}}
+            </select>
+          </div>
+        </div>
+        <div class="form-actions">
+          <button class="button button-primary" type="submit">Add Token</button>
+        </div>
+      </form>
+    </div>
+  </div>
 </div>
 {{ template "footer.tmpl" . }}

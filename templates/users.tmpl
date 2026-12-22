@@ -1,21 +1,99 @@
 {{ template "header.tmpl" . }}
-<div class='list'>
-  {{range $username, $user := .Users}}
-  <div class='list-item'>
-    {{$username}}
-    <a href="/confirm-delete-user?username={{$username}}">
-      <button class='button'>Delete</button>
-    </a>
+<div class="page-header">
+  <div>
+    <h1 class="page-title">Users</h1>
+    <p class="page-subtitle">Manage accounts and administrator access</p>
   </div>
-  {{end}}
 </div>
-<div class='user-adder'>
-  <form action="/users" method="POST">
-     <label for="username">Username:</label>
-     <input type="text" id="username" name="username" required>
-     <label for="is-admin">Is Admin:</label>
-     <input type="checkbox" id="is-admin" name="is-admin">
-     <button class='button' type="submit">Add User</button>
-  </form>
+
+<div class="card">
+  <div class="card-header">
+    <div class="card-heading">
+      <div class="card-icon">{{ template "icon_users" }}</div>
+      <div>
+        <h2 class="card-title">All Users</h2>
+        <p class="card-subtitle">Accounts allowed to manage tunnels and tokens</p>
+      </div>
+    </div>
+  </div>
+  <div class="card-body card-body--flush">
+    {{ if .Users }}
+    <div class="table-wrap">
+      <table class="data-table">
+        <thead>
+          <tr>
+            <th>Username</th>
+            <th>Role</th>
+            <th style="text-align: right;">Actions</th>
+          </tr>
+        </thead>
+        <tbody>
+          {{ range $username, $user := .Users }}
+          <tr>
+            <td>
+              <div class="table-name">
+                <span class="table-icon {{ if $user.IsAdmin }}blue{{ else }}purple{{ end }}">{{ template "icon_user" }}</span>
+                <span>{{ $username }}</span>
+              </div>
+            </td>
+            <td>
+              {{ if $user.IsAdmin }}
+              <span class="badge-status badge-active">Administrator</span>
+              {{ else }}
+              <span class="badge-status badge-offline" style="color:#b9c1e2; border-color:var(--border); background:rgba(18,22,42,.7);">User</span>
+              {{ end }}
+            </td>
+            <td>
+              <div class="actions-cell">
+                <a class="icon-action danger" href="/confirm-delete-user?username={{ $username }}" title="Delete user" aria-label="Delete user">
+                  {{ template "icon_trash" }}
+                </a>
+              </div>
+            </td>
+          </tr>
+          {{ end }}
+        </tbody>
+      </table>
+    </div>
+    {{ else }}
+    <div class="empty-state">
+      <strong>No users yet</strong>
+      Add a user below to get started.
+    </div>
+    {{ end }}
+  </div>
+</div>
+
+<div class="card">
+  <div class="card-header">
+    <div class="card-heading">
+      <div class="card-icon">{{ template "icon_plus" }}</div>
+      <div>
+        <h2 class="card-title">Add User</h2>
+        <p class="card-subtitle">Create a new account</p>
+      </div>
+    </div>
+  </div>
+  <div class="card-body">
+    <div class="user-adder">
+      <form action="/users" method="POST">
+        <div class="form-grid">
+          <div class="input form-group">
+            <label for="username">Username</label>
+            <input type="text" id="username" name="username" placeholder="At least 6 characters" required>
+          </div>
+          <div class="input form-group">
+            <label class="checkbox-row" for="is-admin">
+              <input type="checkbox" id="is-admin" name="is-admin">
+              <span>Grant administrator access</span>
+            </label>
+          </div>
+        </div>
+        <div class="form-actions">
+          <button class="button button-primary" type="submit">Add User</button>
+        </div>
+      </form>
+    </div>
+  </div>
 </div>
 {{ template "footer.tmpl" . }}

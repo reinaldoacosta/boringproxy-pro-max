@@ -1,54 +1,107 @@
 {{ template "header.tmpl" . }}
-<div class='tn-tunnel-list'>
-  {{ range $domain, $tunnel:= .Tunnels }}
-  <div class='tn-tunnel-list-item'>
-    <div class='tn-attribute'>
-      <div class='tn-attribute__name'>Domain:</div>
-      <div class='tn-attribute__value'><a href='https://{{$domain}}'>{{$domain}}</a></div>
-    </div>
-    <div class='tn-attribute'>
-      <div class='tn-attribute__name'>Client:</div>
-      <div class='tn-attribute__value'>{{$tunnel.ClientName}}</div>
-    </div>
-    <div class='tn-attribute'>
-      <div class='tn-attribute__name'>Target:</div>
-      <div class='tn-attribute__value'>{{$tunnel.ClientAddress}}:{{$tunnel.ClientPort}}</div>
-    </div>
-    <div class='button-row'>
-      <a class='button' href="/tunnels/{{$domain}}">View</a>
-      <a class='button' href="/confirm-delete-tunnel?domain={{$domain}}">Delete</a>
-    </div>
+<div class="page-header">
+  <div>
+    <h1 class="page-title">Tunnels</h1>
+    <p class="page-subtitle">Manage your public tunnels and endpoints</p>
   </div>
-  {{ end }}
+  <a class="button button-primary" href="/edit-tunnel">
+    {{ template "icon_plus" }}
+    <span>Create Tunnel</span>
+  </a>
 </div>
 
-<div class='tn-tunnel-list-table'>
-  <table class='tn-tunnel-table'>
-    <thead>
-      <tr>
-        <th class='tn-tunnel-table__cell'>Domain</th>
-        <th class='tn-tunnel-table__cell'>Client</th>
-        <th class='tn-tunnel-table__cell'>Target</th>
-        <th class='tn-tunnel-table__cell'>Actions</th>
-      </tr>
-    </thead>
-    <tbody>
-      {{range $domain, $tunnel:= .Tunnels}}
-      <tr>
-        <td class='tn-tunnel-table__cell'>
-          <a href='https://{{$domain}}' target="_blank">{{$domain}}</a>
-        </td>
-        <td class='tn-tunnel-table__cell'>{{$tunnel.ClientName}}</td>
-        <td class='tn-tunnel-table__cell'>{{$tunnel.ClientAddress}}:{{$tunnel.ClientPort}}</td>
-        <td class='tn-tunnel-table__cell'>
-          <div class='button-row'>
-            <a class='button' href="/tunnels/{{$domain}}">View</a>
-            <a class='button' href="/confirm-delete-tunnel?domain={{$domain}}">Delete</a>
-          </div>
-        </td>
-      </tr>
-      {{ end }}
-    </tbody>
-  </table>
+<div class="card">
+  <div class="card-header">
+    <div class="card-heading">
+      <div class="card-icon">{{ template "icon_tunnels" }}</div>
+      <div>
+        <h2 class="card-title">All Tunnels</h2>
+        <p class="card-subtitle">Public hostnames routed through connected clients</p>
+      </div>
+    </div>
+  </div>
+  <div class="card-body card-body--flush">
+    {{ if .TunnelViews }}
+    <div class="table-wrap">
+      <table class="data-table">
+        <thead>
+          <tr>
+            <th>Name</th>
+            <th>Domain</th>
+            <th>Destination</th>
+            <th>TLS</th>
+            <th>Auth</th>
+            <th>Status</th>
+            <th style="text-align: right;">Actions</th>
+          </tr>
+        </thead>
+        <tbody>
+          {{ range .TunnelViews }}
+          <tr>
+            <td>
+              <div class="table-name">
+                <span class="table-icon {{ if .Active }}blue{{ else }}purple{{ end }}">{{ template "icon_globe" }}</span>
+                <div>
+                  <div>{{ .DisplayName }}</div>
+                  {{ if .ClientName }}<div class="table-sub">{{ .ClientName }}</div>{{ end }}
+                </div>
+              </div>
+            </td>
+            <td>
+              <a class="pill" href="https://{{ .Domain }}" target="_blank" rel="noopener">
+                {{ template "icon_external" }}
+                <span>{{ .Domain }}</span>
+              </a>
+            </td>
+            <td>
+              <span class="pill pill-muted">
+                {{ template "icon_server" }}
+                <span>{{ .Destination }}</span>
+              </span>
+            </td>
+            <td>
+              <span class="mode-pill {{ if eq .TlsTermination "passthrough" }}mode-passthrough{{ else if eq .TlsTermination "server-tls" }}mode-raw{{ end }}">
+                {{ template "icon_lock" }}
+                <span>{{ .TlsLabel }}</span>
+              </span>
+            </td>
+            <td>
+              <span class="auth-pill">
+                {{ template "icon_user_small" }}
+                <span>{{ .AuthLabel }}</span>
+              </span>
+            </td>
+            <td>
+              {{ if .Active }}
+              <span class="badge-status badge-active"><span class="status-dot"></span>Active</span>
+              {{ else }}
+              <span class="badge-status badge-offline"><span class="status-dot"></span>Offline</span>
+              {{ end }}
+            </td>
+            <td>
+              <div class="actions-cell">
+                <a class="icon-action" href="/tunnels/{{ .Domain }}" title="View tunnel" aria-label="View tunnel">
+                  {{ template "icon_eye" }}
+                </a>
+                <a class="icon-action danger" href="/confirm-delete-tunnel?domain={{ .Domain }}" title="Delete tunnel" aria-label="Delete tunnel">
+                  {{ template "icon_trash" }}
+                </a>
+              </div>
+            </td>
+          </tr>
+          {{ end }}
+        </tbody>
+      </table>
+    </div>
+    {{ else }}
+    <div class="empty-state">
+      <strong>No tunnels yet</strong>
+      Create your first tunnel to expose a local service through boringproxy.
+      <div class="form-actions" style="justify-content: center;">
+        <a class="button button-primary" href="/edit-tunnel">{{ template "icon_plus" }} Create Tunnel</a>
+      </div>
+    </div>
+    {{ end }}
+  </div>
 </div>
 {{ template "footer.tmpl" . }}

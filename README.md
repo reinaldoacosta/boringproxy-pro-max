@@ -1,12 +1,3 @@
-boringproxy development is sponsored by [TakingNames.io](https://takingnames.io).
-boringproxy offers full integration with TakingNames.io, providing the simplest
-way to get up and running with your own domain. More information [here](https://takingnames.io/blog/introducing-takingnames-io),
-and a demo video of boringproxy working with TakingNames.io [here](https://youtu.be/9hf72-fYTts).
-
-<a href='https://takingnames.io/blog/introducing-takingnames-io'>
-  <img src='https://user-images.githubusercontent.com/7820200/148330003-5f8062ff-22b2-423d-b945-3db87abf10e5.png' width='400'></img>
-</a>
-
 # Getting Help
 
 If you run into problems running boringproxy, the best place to ask for help is
@@ -58,8 +49,8 @@ boringproxy server  ── QUIC/UDP (multiplexed streams) ──▶  connector  
   API calls are normalized to `server` / `server-tls`.
 - **Automatic certificates** via certmagic (Let's Encrypt or a custom ACME CA),
   including HTTP-01 and TLS-ALPN challenges.
-- **TakingNames.io integration** and per-user DNS TXT ownership verification for
-  non-admin users; admin users bypass ownership verification.
+- **Per-user DNS TXT ownership verification** for non-admin users; admin users
+  bypass ownership verification.
 - **Multi-connection and multi-replica connectors**: `-connections` opens
   parallel sessions per client process, and multiple processes using the same
   client name are pooled with round-robin stream selection.
@@ -130,9 +121,21 @@ Start the public server:
   -accept-ca-terms
 ```
 
-On first run you will be prompted for an admin domain if one is not configured.
-You can enter it manually or bootstrap it through TakingNames.io. Use
-`-print-login` to print an admin login link/token.
+On first setup, the server prompts directly for the admin domain, creates the
+admin user, and prints the admin URL, admin token, and a one-time login
+link/QR code. Later starts only print login information when `-print-login` is
+passed.
+
+Binding TCP 80/443 and UDP 443 requires root or the `cap_net_bind_service`
+capability. After building, grant it to the binary and run as a normal user:
+
+```bash
+sudo setcap cap_net_bind_service=+ep ./boringproxy
+```
+
+Reapply the capability after replacing the binary, or use ports above 1024 with
+`-http-port`, `-https-port`, and `-tunnel-port` (automatic ACME issuance
+requires ports 80/443).
 
 The server listens for connector sessions over **QUIC on UDP 443** by default
 (`-tunnel-port`). The public edge listens on TCP 80/443 (`-http-port` /
@@ -144,6 +147,11 @@ UDP `-https-port`. Make sure the relevant UDP port(s) are open in your firewall.
 HTTP/3 is available for the admin UI and `server` mode HTTP tunnels. Tunnels
 using raw forwarding modes (`server-tls` and `passthrough`) operate over TCP
 and reject HTTP/3 requests.
+
+On Linux, high-throughput QUIC works best with larger UDP socket buffers. You
+can raise `net.core.rmem_max` / `net.core.wmem_max` (quic-go targets 7 MiB).
+boringproxy suppresses quic-go's low-buffer warning by default; set
+`QUIC_GO_DISABLE_RECEIVE_BUFFER_WARNING=false` to re-enable it.
 
 ### Server flags
 
@@ -158,11 +166,11 @@ and reject HTTP/3 requests.
 | `-https-port` | `443` | Public HTTPS port; also the HTTP/3 UDP port |
 | `-allow-http` | `false` | Serve plain HTTP instead of redirecting to HTTPS |
 | `-tunnel-port` | `443` | QUIC UDP port for connector sessions |
-| `-public-ip` | | Public IP used for DNS/TakingNames setup |
+| `-public-ip` | | Public IP used when checking/creating DNS records |
 | `-db-dir` | | Directory for the JSON database |
 | `-cert-dir` | | Directory for certmagic certificate storage |
 | `-behind-proxy` | `false` | Trust incoming `X-Forwarded-For` from an upstream proxy |
-| `-print-login` | `false` | Print the admin login link and QR code |
+| `-print-login` | `false` | Print the admin URL, token, and login link/QR code on every start |
 
 Automatic certificate issuance is enabled only when `-http-port` is 80 and
 `-https-port` is 443. With other ports, ACME management is disabled; use

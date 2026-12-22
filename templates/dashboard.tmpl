@@ -1,0 +1,251 @@
+{{ template "header.tmpl" . }}
+<div class="page-header">
+  <div>
+    <h1 class="page-title">Dashboard</h1>
+    <p class="page-subtitle">Manage your tunnels, clients and access settings</p>
+  </div>
+</div>
+
+<div class="stats-grid">
+  <div class="stat-card">
+    <div class="stat-icon blue">{{ template "icon_globe" }}</div>
+    <div class="stat-meta">
+      <div class="stat-value">{{ .Stats.Tunnels }}</div>
+      <div class="stat-label">Active Tunnels</div>
+    </div>
+    <svg class="stat-spark" viewBox="0 0 90 38" fill="none" aria-hidden="true">
+      <path d="M2 30 C14 29 18 12 30 16 C42 20 46 30 58 18 C68 9 78 15 88 4" stroke="#5e8dff" stroke-width="2.5" stroke-linecap="round" />
+    </svg>
+  </div>
+
+  <div class="stat-card">
+    <div class="stat-icon green">{{ template "icon_monitor" }}</div>
+    <div class="stat-meta">
+      <div class="stat-value">{{ .Stats.Clients }}</div>
+      <div class="stat-label">Connected Clients</div>
+    </div>
+    <svg class="stat-spark" viewBox="0 0 90 38" fill="none" aria-hidden="true">
+      <path d="M2 31 C16 31 18 15 32 20 C44 25 48 31 61 18 C71 9 79 14 88 5" stroke="#2dd48f" stroke-width="2.5" stroke-linecap="round" />
+    </svg>
+  </div>
+
+  <div class="stat-card">
+    <div class="stat-icon purple">{{ template "icon_key" }}</div>
+    <div class="stat-meta">
+      <div class="stat-value">{{ .Stats.Tokens }}</div>
+      <div class="stat-label">Active Tokens</div>
+    </div>
+    <svg class="stat-spark" viewBox="0 0 90 38" fill="none" aria-hidden="true">
+      <path d="M2 30 C14 29 17 14 29 17 C41 20 47 29 58 19 C69 10 78 14 88 3" stroke="#a56bff" stroke-width="2.5" stroke-linecap="round" />
+    </svg>
+  </div>
+
+  <div class="stat-card">
+    <div class="stat-icon orange">{{ template "icon_users" }}</div>
+    <div class="stat-meta">
+      <div class="stat-value">{{ .Stats.Users }}</div>
+      <div class="stat-label">Users</div>
+    </div>
+    <svg class="stat-spark" viewBox="0 0 90 38" fill="none" aria-hidden="true">
+      <path d="M2 30 C15 30 16 22 29 24 C42 26 46 11 58 16 C70 21 78 15 88 4" stroke="#ffa43d" stroke-width="2.5" stroke-linecap="round" />
+    </svg>
+  </div>
+</div>
+
+<div class="card">
+  <div class="card-header">
+    <div class="card-heading">
+      <div class="card-icon">{{ template "icon_tunnels" }}</div>
+      <div>
+        <h2 class="card-title">Tunnels</h2>
+        <p class="card-subtitle">Manage your public tunnels and endpoints</p>
+      </div>
+    </div>
+    <a class="button button-primary" href="/edit-tunnel">
+      {{ template "icon_plus" }}
+      <span>Create Tunnel</span>
+    </a>
+  </div>
+  <div class="card-body card-body--flush">
+    {{ if .TunnelViews }}
+    <div class="table-wrap">
+      <table class="data-table">
+        <thead>
+          <tr>
+            <th>Name</th>
+            <th>Domain</th>
+            <th>Destination</th>
+            <th>TLS</th>
+            <th>Auth</th>
+            <th>Status</th>
+            <th style="text-align: right;">Actions</th>
+          </tr>
+        </thead>
+        <tbody>
+          {{ range .TunnelViews }}
+          <tr>
+            <td>
+              <div class="table-name">
+                <span class="table-icon {{ if .Active }}blue{{ else }}purple{{ end }}">{{ template "icon_globe" }}</span>
+                <div>
+                  <div>{{ .DisplayName }}</div>
+                  {{ if .ClientName }}<div class="table-sub">{{ .ClientName }}</div>{{ end }}
+                </div>
+              </div>
+            </td>
+            <td>
+              <a class="pill" href="https://{{ .Domain }}" target="_blank" rel="noopener">
+                {{ template "icon_external" }}
+                <span>{{ .Domain }}</span>
+              </a>
+            </td>
+            <td>
+              <span class="pill pill-muted">
+                {{ template "icon_server" }}
+                <span>{{ .Destination }}</span>
+              </span>
+            </td>
+            <td>
+              <span class="mode-pill {{ if eq .TlsTermination "passthrough" }}mode-passthrough{{ else if eq .TlsTermination "server-tls" }}mode-raw{{ end }}">
+                {{ template "icon_lock" }}
+                <span>{{ .TlsLabel }}</span>
+              </span>
+            </td>
+            <td>
+              <span class="auth-pill">
+                {{ template "icon_user_small" }}
+                <span>{{ .AuthLabel }}</span>
+              </span>
+            </td>
+            <td>
+              {{ if .Active }}
+              <span class="badge-status badge-active"><span class="status-dot"></span>Active</span>
+              {{ else }}
+              <span class="badge-status badge-offline"><span class="status-dot"></span>Offline</span>
+              {{ end }}
+            </td>
+            <td>
+              <div class="actions-cell">
+                <a class="icon-action" href="/tunnels/{{ .Domain }}" title="View tunnel" aria-label="View tunnel">
+                  {{ template "icon_eye" }}
+                </a>
+                <a class="icon-action danger" href="/confirm-delete-tunnel?domain={{ .Domain }}" title="Delete tunnel" aria-label="Delete tunnel">
+                  {{ template "icon_trash" }}
+                </a>
+              </div>
+            </td>
+          </tr>
+          {{ end }}
+        </tbody>
+      </table>
+    </div>
+    {{ else }}
+    <div class="empty-state">
+      <strong>No tunnels yet</strong>
+      Create your first tunnel to expose a local service through boringproxy.
+    </div>
+    {{ end }}
+  </div>
+</div>
+
+<div class="dashboard-grid">
+  <div class="card">
+    <div class="card-header">
+      <div class="card-heading">
+        <div class="card-icon">{{ template "icon_monitor" }}</div>
+        <div>
+          <h2 class="card-title">Clients</h2>
+          <p class="card-subtitle">Manage connected clients</p>
+        </div>
+      </div>
+      <a class="button button-muted" href="/clients">
+        <span>View All</span>
+        {{ template "icon_chevron_right" }}
+      </a>
+    </div>
+    <div class="card-body card-body--flush">
+      {{ if .ClientViews }}
+      <div class="table-wrap">
+        <table class="data-table" style="min-width: 420px;">
+          <thead>
+            <tr>
+              <th>Name</th>
+              <th>Host</th>
+              <th>Last Seen</th>
+              <th>Status</th>
+            </tr>
+          </thead>
+          <tbody>
+            {{ range .ClientViews }}
+            <tr>
+              <td>
+                <div class="table-name">
+                  <span class="table-icon {{ if .Online }}green{{ else }}purple{{ end }}">{{ template "icon_monitor" }}</span>
+                  <div>
+                    <div>{{ .Name }}</div>
+                    <div class="table-sub">{{ .Owner }}</div>
+                  </div>
+                </div>
+              </td>
+              <td><span class="monospace">{{ .Host }}</span></td>
+              <td class="table-sub" style="margin: 0; font-size: 13px;">{{ .LastSeen }}</td>
+              <td>
+                {{ if .Online }}
+                <span class="badge-status badge-active"><span class="status-dot"></span>Online</span>
+                {{ else }}
+                <span class="badge-status badge-offline"><span class="status-dot"></span>Offline</span>
+                {{ end }}
+              </td>
+            </tr>
+            {{ end }}
+          </tbody>
+        </table>
+      </div>
+      {{ else }}
+      <div class="empty-state">
+        <strong>No clients yet</strong>
+        Start a connector to register a client with the server.
+      </div>
+      {{ end }}
+    </div>
+  </div>
+
+  <div class="card">
+    <div class="card-header">
+      <div class="card-heading">
+        <div class="card-icon">{{ template "icon_clock" }}</div>
+        <div>
+          <h2 class="card-title">Recent Activity</h2>
+          <p class="card-subtitle">Latest events and changes</p>
+        </div>
+      </div>
+      {{ if .User.IsAdmin }}
+      <a class="button button-muted" href="/api/metrics" target="_blank" rel="noopener">
+        <span>Metrics</span>
+        {{ template "icon_chevron_right" }}
+      </a>
+      {{ end }}
+    </div>
+    <div class="card-body">
+      {{ if .Activity }}
+      <div class="activity-list">
+        {{ range .Activity }}
+        <div class="activity-item">
+          <div class="activity-time">{{ .Relative }}</div>
+          <div class="activity-dot-wrap">
+            <span class="activity-dot kind-{{ .Kind }}"></span>
+          </div>
+          <div class="activity-message">{{ .Message }}</div>
+        </div>
+        {{ end }}
+      </div>
+      {{ else }}
+      <div class="empty-state">
+        <strong>No recent activity</strong>
+        Events will appear here as you manage tunnels and clients.
+      </div>
+      {{ end }}
+    </div>
+  </div>
+</div>
+{{ template "footer.tmpl" . }}

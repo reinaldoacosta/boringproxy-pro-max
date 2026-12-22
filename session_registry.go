@@ -39,6 +39,7 @@ type SessionRegistry struct {
 	nextID   atomic.Uint64
 	rr       atomic.Uint64
 	metrics  *Metrics
+	activity *ActivityLog
 }
 
 func NewSessionRegistry(metrics *Metrics) *SessionRegistry {
@@ -48,6 +49,10 @@ func NewSessionRegistry(metrics *Metrics) *SessionRegistry {
 	}
 	r.snapshot.Store(map[string][]*ActiveSession{})
 	return r
+}
+
+func (r *SessionRegistry) SetActivityLog(activity *ActivityLog) {
+	r.activity = activity
 }
 
 func sessionKey(owner, clientName string) string {
@@ -81,6 +86,9 @@ func (r *SessionRegistry) Add(identity SessionIdentity, session MultiplexedSessi
 	if r.metrics != nil {
 		r.metrics.ClientSessionsConnected.Add(1)
 		r.metrics.ClientSessionsTotal.Add(1)
+	}
+	if r.activity != nil {
+		r.activity.Add(fmt.Sprintf("Client connected: %s (%s)", identity.ClientName, identity.Owner), "connected")
 	}
 
 	go func() {
@@ -116,6 +124,9 @@ func (r *SessionRegistry) Remove(active *ActiveSession) {
 	_ = active.Session.Close()
 	if r.metrics != nil {
 		r.metrics.ClientSessionsConnected.Add(-1)
+	}
+	if r.activity != nil {
+		r.activity.Add(fmt.Sprintf("Client disconnected: %s (%s)", active.Identity.ClientName, active.Identity.Owner), "disconnected")
 	}
 }
 

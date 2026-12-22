@@ -1,14 +1,32 @@
 {{ template "header.tmpl" . }}
-<h1>Add Token</h1>
-<form action="/tokens" method="POST">
-  <input type="hidden" name="owner" value="{{$.Owner}}">
-  <label for="token-client">Limit to client:</label>
-  <select id="token-client" name="client">
-    <option value="any">No</option>
-    {{range $clientName, $c := $.User.Clients}}
-    <option value="{{$clientName}}">{{$clientName}}</option>
-    {{end}}
-  </select>
-  <button class='button' type="submit">Submit</button>
-</form>
+<div class="page-header">
+  <div>
+    <h1 class="page-title">Add Token</h1>
+    <p class="page-subtitle">Choose whether this token is limited to a specific client</p>
+  </div>
+  <a class="button button-muted" href="/tokens">Back to Tokens</a>
+</div>
+
+<div class="card">
+  <div class="card-body" style="padding-top: 22px;">
+    <form action="/tokens" method="POST">
+      <div class="form-grid">
+        <input type="hidden" name="owner" value="{{$.Owner}}">
+        <div class="input form-group">
+          <label for="token-client">Limit to client</label>
+          <select id="token-client" name="client">
+            <option value="any">No — any client (includes login link)</option>
+            {{range $clientName, $c := $.User.Clients}}
+            <option value="{{$clientName}}">{{$clientName}}</option>
+            {{end}}
+          </select>
+        </div>
+      </div>
+      <div class="form-actions">
+        <button class="button button-primary" type="submit">Create Token</button>
+        <a class="button button-muted" href="/tokens">Cancel</a>
+      </div>
+    </form>
+  </div>
+</div>
 {{ template "footer.tmpl" . }}

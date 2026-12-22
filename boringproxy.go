@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"context"
 	"crypto/tls"
+	"errors"
 	"flag"
 	"fmt"
 	"io"
@@ -42,7 +43,7 @@ func Listen() {
 	tunnelPort := flagSet.Int("tunnel-port", defaultTunnelPort, "QUIC tunnel UDP port")
 	dbDir := flagSet.String("db-dir", "", "Database file directory")
 	certDir := flagSet.String("cert-dir", "", "TLS cert directory")
-	printLogin := flagSet.Bool("print-login", false, "Prints admin login information")
+	printLogin := flagSet.Bool("print-login", false, "Prints admin login information on every start (also shown automatically on first setup)")
 	httpPort := flagSet.Int("http-port", 80, "HTTP (insecure) port")
 	httpsPort := flagSet.Int("https-port", 443, "HTTPS (secure) port")
 	allowHttp := flagSet.Bool("allow-http", false, "Allow unencrypted (HTTP) requests")
@@ -125,10 +126,11 @@ func Listen() {
 	}
 
 	adminDomain := db.GetAdminDomain()
+	firstSetup := adminDomain == "" || len(db.GetUsers()) == 0
 
 	if adminDomain == "" {
 
-		err = setAdminDomain(certConfig, db, namedropClient, autoCerts)
+		err = setAdminDomain(certConfig, db, autoCerts)
 		if err != nil {
 			log.Fatal(err)
 		}
@@ -153,7 +155,7 @@ func Listen() {
 
 	}
 
-	if *printLogin {
+	if *printLogin || firstSetup {
 		for token, tokenData := range db.GetTokens() {
 			if tokenData.Owner == "admin" && tokenData.Client == "" {
 				printLoginInfo(token, db.GetAdminDomain(), *httpsPort, auth)
@@ -173,6 +175,8 @@ func Listen() {
 
 	metrics := newMetrics()
 	sessions := NewSessionRegistry(metrics)
+	sessions.SetActivityLog(db.Activity())
+	db.Activity().Add("Server started", "system")
 	api := NewApi(config, db, auth, tunMan, sessions, metrics)
 
 	webUiHandler := NewWebUiHandler(config, db, api, auth)
@@ -218,7 +222,7 @@ func Listen() {
 	}
 	quicTransport, err := NewQUICTransport(fmt.Sprintf(":%d", *tunnelPort), tunnelTLSConfig, defaultQUICConfig())
 	if err != nil {
-		log.Fatal(err)
+		log.Fatal(formatListenError("udp", fmt.Sprintf(":%d", *tunnelPort), err))
 	}
 	p.sessionTransport = quicTransport
 	http3Enabled := shareHTTP3Listener
@@ -231,7 +235,7 @@ func Listen() {
 			MinVersion:     tls.VersionTLS13,
 		}
 		if _, err := StartHTTP3Listener(context.Background(), fmt.Sprintf(":%d", *httpsPort), h3TLSConfig, defaultQUICConfig(), http3Server); err != nil {
-			log.Printf("WARNING: failed to start HTTP/3 listener on UDP :%d: %v", *httpsPort, err)
+			log.Printf("WARNING: %v", formatListenError("udp", fmt.Sprintf(":%d", *httpsPort), err))
 		} else {
 			http3Enabled = true
 		}
@@ -262,8 +266,8 @@ func Listen() {
 				IdleTimeout:       120 * time.Second,
 				ErrorLog:          quietLog,
 			}
-			if err := plainServer.ListenAndServe(); err != nil {
-				log.Fatalf("ListenAndServe error: %v", err)
+			if err := plainServer.ListenAndServe(); err != nil && err != http.ErrServerClosed {
+				log.Fatal(formatListenError("tcp", fmt.Sprintf(":%d", *httpPort), err))
 			}
 		} else {
 			redirectTLS := func(w http.ResponseWriter, r *http.Request) {
@@ -278,8 +282,8 @@ func Listen() {
 				IdleTimeout:       120 * time.Second,
 				ErrorLog:          quietLog,
 			}
-			if err := redirectServer.ListenAndServe(); err != nil {
-				log.Fatalf("ListenAndServe error: %v", err)
+			if err := redirectServer.ListenAndServe(); err != nil && err != http.ErrServerClosed {
+				log.Fatal(formatListenError("tcp", fmt.Sprintf(":%d", *httpPort), err))
 			}
 		}
 
@@ -299,7 +303,7 @@ func Listen() {
 
 	listener, err := net.Listen("tcp", fmt.Sprintf(":%d", *httpsPort))
 	if err != nil {
-		log.Fatal(err)
+		log.Fatal(formatListenError("tcp", fmt.Sprintf(":%d", *httpsPort), err))
 	}
 
 	log.Println("Ready")
@@ -315,38 +319,31 @@ func Listen() {
 	}
 }
 
-func setAdminDomain(certConfig *certmagic.Config, db *Database, namedropClient *namedrop.Client, autoCerts bool) error {
-	action := prompt("\nNo admin domain set. Select an option below:\nEnter '1' to input manually\nEnter '2' to configure through TakingNames.io\n")
-	switch action {
-	case "1":
-		adminDomain := prompt("\nEnter admin domain:\n")
+func setAdminDomain(certConfig *certmagic.Config, db *Database, autoCerts bool) error {
+	for {
+		adminDomain := strings.ToLower(prompt("\nEnter admin domain (e.g. bp.example.com):\n"))
+		if err := validateDomain(adminDomain); err != nil {
+			fmt.Println("Invalid domain. Please enter a valid hostname such as bp.example.com.")
+			continue
+		}
 
 		if autoCerts {
 			err := certConfig.ManageSync(context.Background(), []string{adminDomain})
 			if err != nil {
-				log.Fatal(err)
+				return fmt.Errorf("failed to acquire certificate for admin domain %s: %w", adminDomain, err)
 			}
 		}
 
 		db.SetAdminDomain(adminDomain)
-	case "2":
-
-		log.Println("Get bootstrap domain")
-
-		namedropLink, err := namedropClient.BootstrapLink()
-		if err != nil {
-			log.Fatal(err)
-		}
-
-		qrterminal.GenerateHalfBlock(namedropLink, qrterminal.L, os.Stdout)
-		fmt.Println("Use the link below or scan the QR code above to select an admin domain:")
-		fmt.Printf("%s\n\n", namedropLink)
-
-	default:
-		log.Fatal("Invalid option")
+		return nil
 	}
+}
 
-	return nil
+func formatListenError(network, addr string, err error) error {
+	if errors.Is(err, os.ErrPermission) {
+		return fmt.Errorf("failed to listen on %s %s: permission denied. Ports below 1024 require root or the net_bind_service capability; run \"sudo setcap cap_net_bind_service=+ep %s\" (after rebuilding), or choose ports above 1024 with -http-port, -https-port, and -tunnel-port: %w", network, addr, os.Args[0], err)
+	}
+	return fmt.Errorf("failed to listen on %s %s: %w", network, addr, err)
 }
 
 func prompt(promptText string) string {
@@ -362,14 +359,15 @@ func printLoginInfo(token, adminDomain string, httpsPort int, auth *Auth) {
 		log.Printf("Failed to create login code: %v", err)
 		return
 	}
-	var url string
+	adminURL := fmt.Sprintf("https://%s", adminDomain)
 	if httpsPort != 443 {
-		url = fmt.Sprintf("https://%s:%d/login?code=%s", adminDomain, httpsPort, code)
-	} else {
-		url = fmt.Sprintf("https://%s/login?code=%s", adminDomain, code)
+		adminURL = fmt.Sprintf("https://%s:%d", adminDomain, httpsPort)
 	}
-	log.Println(fmt.Sprintf("Admin login link: %s", url))
-	qrterminal.GenerateHalfBlock(url, qrterminal.L, os.Stdout)
+	loginURL := fmt.Sprintf("%s/login?code=%s", adminURL, code)
+	log.Printf("Admin URL: %s", adminURL)
+	log.Printf("Admin token: %s", token)
+	log.Printf("Admin login link: %s", loginURL)
+	qrterminal.GenerateHalfBlock(loginURL, qrterminal.L, os.Stdout)
 }
 
 // Taken from https://stackoverflow.com/a/48519490/943814

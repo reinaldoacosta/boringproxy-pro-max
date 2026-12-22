@@ -1,23 +1,23 @@
 <!doctype html>
-<html>
+<html lang="en">
   <head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
     <meta http-equiv="refresh" content="0; URL='{{$.TargetUrl}}'" />
-
+    <title>Loading · boringproxy</title>
+    <link rel="icon" href="/logo.png">
     <style>
       {{ template "styles.tmpl" }}
-      .dialog {
-        display: block;
-      }
+      .dialog { display: block; }
     </style>
   </head>
-
   <body>
-    <div class='dialog'>
-      <div class='dialog__overlay'></div>
-      <div class='dialog__content'>
-        <p>
-          Loading...
-        </p>
+    <div class="dialog">
+      <div class="dialog__overlay"></div>
+      <div class="dialog__content loading-card">
+        <h2 class="dialog__title">Setting up your tunnel…</h2>
+        <p>This can take a moment while certificates and DNS are checked.</p>
+        <a class="button button-primary" href="{{$.TargetUrl}}">Continue</a>
       </div>
     </div>
   </body>

@@ -1,37 +1,84 @@
 <!doctype html>
-<html>
+<html lang="en">
   <head>
     <meta charset="utf-8">
     <meta name="viewport" content="width=device-width, initial-scale=1" />
-    
+    <meta name="theme-color" content="#0a0c17">
     <title>boringproxy</title>
-    
     <link rel="icon" href="/logo.png">
-    
     <style>
       {{ template "styles.tmpl" }}
     </style>
-
-    <style>
-    </style>
   </head>
-
   <body>
-    <main>
-      <input type='checkbox' id='menu-toggle'/>
-      <label id='menu-label' for='menu-toggle'>Menu</label>
+    <input type="checkbox" id="menu-toggle" class="menu-toggle" />
+    <label for="menu-toggle" class="mobile-bar">
+      {{ template "icon_brand" }}
+      <span>Boringproxy</span>
+      <span class="mobile-menu-icon">{{ template "icon_menu" }}</span>
+    </label>
 
-      <div class='page'>
-        <div class='menu'>
-          <a class='menu-item' href='/tunnels'>Tunnels</a>
-          <a class='menu-item' href='/edit-tunnel'>Add Tunnel</a>
-          <a class='menu-item' href='/tokens'>Tokens</a>
-          <a class='menu-item' href='/clients'>Clients</a>
-          {{ if $.User.IsAdmin }}
-          <a class='menu-item' href='/users'>Users</a>
+    <div class="app-shell">
+      <aside class="sidebar">
+        <a class="brand" href="/">
+          {{ template "icon_brand" }}
+          <span class="brand-text">Boringproxy</span>
+        </a>
+
+        <nav class="nav" aria-label="Main navigation">
+          <a class="nav-item" data-nav="dashboard" href="/">
+            {{ template "icon_dashboard" }}
+            <span>Dashboard</span>
+          </a>
+          <a class="nav-item" data-nav="tunnels" href="/tunnels">
+            {{ template "icon_tunnels" }}
+            <span>Tunnels</span>
+          </a>
+          <a class="nav-item" data-nav="clients" href="/clients">
+            {{ template "icon_clients" }}
+            <span>Clients</span>
+          </a>
+          <a class="nav-item" data-nav="tokens" href="/tokens">
+            {{ template "icon_key" }}
+            <span>Tokens</span>
+          </a>
+          {{ if .User.IsAdmin }}
+          <a class="nav-item" data-nav="users" href="/users">
+            {{ template "icon_users" }}
+            <span>Users</span>
+          </a>
           {{ end }}
-          <a class='menu-item' href='/confirm-logout'>Logout</a>
-        </div>
-  
-        <div class='content'>
+          <div class="nav-divider"></div>
+          {{ if .User.IsAdmin }}
+          <a class="nav-item" href="/api/metrics" target="_blank" rel="noopener">
+            {{ template "icon_logs" }}
+            <span>Metrics</span>
+          </a>
+          {{ end }}
+        </nav>
 
+        <div class="sidebar-footer">
+          <div class="system-status">
+            <span class="status-dot"></span>
+            <div>
+              <div class="system-title">System Online</div>
+              <div class="system-version">v{{ version }}</div>
+            </div>
+          </div>
+          <a class="logout-link" href="/confirm-logout">
+            {{ template "icon_logout" }}
+            <span>Logout</span>
+          </a>
+        </div>
+      </aside>
+
+      <main class="main">
+        <header class="topbar">
+          <div class="topbar-actions">
+            <span class="online-pill"><span class="status-dot"></span> Online</span>
+            <a class="avatar" href="/confirm-logout" title="Account / logout" aria-label="Account / logout">
+              {{ template "icon_user" }}
+            </a>
+          </div>
+        </header>
+        <div class="content">

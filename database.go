@@ -3,6 +3,7 @@ package main
 import (
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io/ioutil"
 	"log"
 	"path/filepath"
@@ -26,6 +27,7 @@ type Database struct {
 	closeCh     chan struct{}
 	closeOnce   sync.Once
 	routeSnap   atomic.Value // *routeSnapshot
+	activity    *ActivityLog
 }
 
 type TokenData struct {
@@ -104,6 +106,19 @@ func (d *Database) publishRouteSnapshotLocked() {
 	})
 }
 
+func (d *Database) Activity() *ActivityLog {
+	if d == nil {
+		return nil
+	}
+	return d.activity
+}
+
+func (d *Database) recordActivity(message, kind string) {
+	if d != nil && d.activity != nil {
+		d.activity.Add(message, kind)
+	}
+}
+
 // RouteSnapshot returns an immutable routing table suitable for hot-path reads
 // without taking a lock.
 func (d *Database) RouteSnapshot() *routeSnapshot {
@@ -167,6 +182,7 @@ func NewDatabase(path string) (*Database, error) {
 	db.persistCh = make(chan struct{}, 1)
 	db.persistDone = make(chan struct{})
 	db.closeCh = make(chan struct{})
+	db.activity = NewActivityLog(50)
 	db.publishRouteSnapshotLocked()
 	go db.persistLoop()
 	db.persist()
@@ -223,6 +239,7 @@ func (d *Database) SetAdminDomain(adminDomain string) {
 
 	d.AdminDomain = adminDomain
 	d.publishRouteSnapshotLocked()
+	d.recordActivity(fmt.Sprintf("Admin domain configured: %s", adminDomain), "system")
 
 	d.persist()
 }
@@ -275,6 +292,11 @@ func (d *Database) AddToken(owner, client string) (string, error) {
 		Owner:  owner,
 		Client: client,
 	}
+	if client != "" {
+		d.recordActivity(fmt.Sprintf("Token created for %s (%s)", client, owner), "token")
+	} else {
+		d.recordActivity(fmt.Sprintf("Token created for %s", owner), "token")
+	}
 
 	d.persist()
 
@@ -312,6 +334,7 @@ func (d *Database) SetTokenData(token string, tokenData TokenData) {
 	defer d.mutex.Unlock()
 
 	d.Tokens[token] = tokenData
+	d.recordActivity(fmt.Sprintf("Token updated for %s", tokenData.Owner), "token")
 	d.persist()
 }
 
@@ -319,6 +342,9 @@ func (d *Database) DeleteTokenData(token string) {
 	d.mutex.Lock()
 	defer d.mutex.Unlock()
 
+	if tokenData, exists := d.Tokens[token]; exists {
+		d.recordActivity(fmt.Sprintf("Token revoked for %s", tokenData.Owner), "token")
+	}
 	delete(d.Tokens, token)
 
 	d.persist()
@@ -344,8 +370,13 @@ func (d *Database) SetTunnel(domain string, tun Tunnel) {
 	d.mutex.Lock()
 	defer d.mutex.Unlock()
 
+	action := "Tunnel created"
+	if _, exists := d.Tunnels[domain]; exists {
+		action = "Tunnel updated"
+	}
 	d.Tunnels[domain] = tun
 	d.publishRouteSnapshotLocked()
+	d.recordActivity(fmt.Sprintf("%s: %s", action, domain), "tunnel")
 	d.persist()
 }
 
@@ -353,6 +384,9 @@ func (d *Database) DeleteTunnel(domain string) {
 	d.mutex.Lock()
 	defer d.mutex.Unlock()
 
+	if _, exists := d.Tunnels[domain]; exists {
+		d.recordActivity(fmt.Sprintf("Tunnel deleted: %s", domain), "tunnel")
+	}
 	delete(d.Tunnels, domain)
 	d.publishRouteSnapshotLocked()
 	d.persist()
@@ -417,8 +451,12 @@ func (d *Database) SetClient(ownerId, clientId string) error {
 	if user.Clients == nil {
 		user.Clients = make(map[string]DbClient)
 	}
+	_, existed := user.Clients[clientId]
 	user.Clients[clientId] = DbClient{}
 	d.Users[ownerId] = user
+	if !existed {
+		d.recordActivity(fmt.Sprintf("Client registered: %s (%s)", clientId, ownerId), "client")
+	}
 	d.persist()
 
 	return nil
@@ -431,6 +469,9 @@ func (d *Database) DeleteClient(ownerId, clientId string) error {
 	user, exists := d.Users[ownerId]
 	if !exists {
 		return errors.New("User doesn't exist")
+	}
+	if _, hadClient := user.Clients[clientId]; hadClient {
+		d.recordActivity(fmt.Sprintf("Client removed: %s (%s)", clientId, ownerId), "client")
 	}
 	delete(user.Clients, clientId)
 	d.Users[ownerId] = user
@@ -481,6 +522,7 @@ func (d *Database) AddUser(username string, isAdmin bool) error {
 		VerificationToken: verificationToken,
 		Clients:           make(map[string]DbClient),
 	}
+	d.recordActivity(fmt.Sprintf("User created: %s", username), "user")
 
 	d.persist()
 
@@ -491,6 +533,9 @@ func (d *Database) DeleteUser(username string) {
 	d.mutex.Lock()
 	defer d.mutex.Unlock()
 
+	if _, exists := d.Users[username]; exists {
+		d.recordActivity(fmt.Sprintf("User deleted: %s", username), "user")
+	}
 	delete(d.Users, username)
 
 	d.persist()

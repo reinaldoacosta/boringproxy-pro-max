@@ -1,32 +1,24 @@
 <!doctype html>
-<html>
+<html lang="en">
   <head>
     {{ template "head_common.tmpl" }}
     <style>
-      .dialog {
-        display: block;
-      }
+      .dialog { display: block; }
     </style>
   </head>
-
   <body>
-    <main>
-      <div class='dialog'>
-        <a href="{{.CancelUrl}}" class='dialog__overlay'></a>
-        <div class='dialog__content'>
-          <p>
-          {{.Message}}
-          </p>
-          <div class='button-row'>
-            <form action="{{.ConfirmUrl}}" method="POST" style="display:inline">
-              <button class='button red-button' type="submit">Confirm</button>
-            </form>
-            <a href="{{.CancelUrl}}">
-              <button class='button green-button'>Cancel</button>
-            </a>
-          </div>
+    <div class="dialog">
+      <a href="{{.CancelUrl}}" class="dialog__overlay" aria-label="Cancel"></a>
+      <div class="dialog__content">
+        <h2 class="dialog__title">Confirm action</h2>
+        <p>{{.Message}}</p>
+        <div class="button-row">
+          <a class="button button-muted" href="{{.CancelUrl}}">Cancel</a>
+          <form action="{{.ConfirmUrl}}" method="POST" style="display:inline">
+            <button class="button button-danger" type="submit">Confirm</button>
+          </form>
         </div>
       </div>
-    </main>
+    </div>
   </body>
 </html>
