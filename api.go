@@ -489,6 +489,9 @@ func (a *Api) CreateTunnel(tokenData TokenData, params url.Values) (*Tunnel, err
 	}
 
 	clientName := params.Get("client-name")
+	if clientName == "none" {
+		clientName = ""
+	}
 
 	clientPort := 0
 	clientPortParam := params.Get("client-port")
@@ -548,6 +551,105 @@ func (a *Api) CreateTunnel(tokenData TokenData, params url.Values) (*Tunnel, err
 	}
 
 	tunnel, err := a.tunMan.RequestCreateTunnel(request, callerIsAdmin)
+	if err != nil {
+		return nil, err
+	}
+
+	return &tunnel, nil
+}
+
+func (a *Api) UpdateTunnel(tokenData TokenData, params url.Values) (*Tunnel, error) {
+	originalDomain := strings.TrimSpace(params.Get("original-domain"))
+	if originalDomain == "" {
+		return nil, errors.New("Invalid domain parameter")
+	}
+
+	existing, exists := a.db.GetTunnel(originalDomain)
+	if !exists {
+		return nil, errors.New("Tunnel doesn't exist")
+	}
+
+	caller, _ := a.db.GetUser(tokenData.Owner)
+	callerIsAdmin := caller.IsAdmin
+	if !callerIsAdmin && existing.Owner != tokenData.Owner {
+		return nil, errors.New("Unauthorized")
+	}
+
+	domain := strings.TrimSpace(params.Get("domain"))
+	if domain == "" {
+		return nil, errors.New("Invalid domain parameter")
+	}
+	if err := validateDomain(domain); err != nil {
+		return nil, err
+	}
+
+	clientName := params.Get("client-name")
+	if clientName == "none" {
+		clientName = ""
+	}
+
+	clientPort := 0
+	clientPortParam := params.Get("client-port")
+	if clientPortParam != "" {
+		var err error
+		clientPort, err = strconv.Atoi(clientPortParam)
+		if err != nil || clientPort < 1 || clientPort > 65535 {
+			return nil, errors.New("Invalid client-port parameter")
+		}
+	}
+
+	clientAddr := params.Get("client-addr")
+	if clientAddr == "" {
+		clientAddr = "127.0.0.1"
+	}
+	if len(clientAddr) > 255 || strings.ContainsAny(clientAddr, " \t\r\n") {
+		return nil, errors.New("Invalid client-addr parameter")
+	}
+	if !callerIsAdmin && !isLoopbackHost(clientAddr) {
+		return nil, errors.New("Non-admin users may only use loopback client addresses")
+	}
+
+	passwordProtect := params.Get("password-protect") == "on"
+
+	var username string
+	var password string
+	if passwordProtect {
+		username = params.Get("username")
+		if username == "" {
+			return nil, errors.New("Username required")
+		}
+
+		password = params.Get("password")
+		if password == "" {
+			if existing.AuthPassword != "" {
+				password = existing.AuthPassword
+			} else {
+				return nil, errors.New("Password required")
+			}
+		}
+	}
+
+	tlsTermInput := params.Get("tls-termination")
+	if tlsTermInput == "" {
+		return nil, errors.New("Invalid tls-termination parameter")
+	}
+	tlsTerm, ok := canonicalTLSTermination(tlsTermInput)
+	if !ok {
+		return nil, errors.New("Invalid tls-termination parameter")
+	}
+
+	request := Tunnel{
+		Domain:         domain,
+		Owner:          existing.Owner,
+		ClientName:     clientName,
+		ClientPort:     clientPort,
+		ClientAddress:  clientAddr,
+		AuthUsername:   username,
+		AuthPassword:   password,
+		TlsTermination: tlsTerm,
+	}
+
+	tunnel, err := a.tunMan.RequestUpdateTunnel(originalDomain, request, callerIsAdmin)
 	if err != nil {
 		return nil, err
 	}

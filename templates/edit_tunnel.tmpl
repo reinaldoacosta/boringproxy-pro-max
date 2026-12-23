@@ -1,10 +1,16 @@
 {{ template "header.tmpl" . }}
 <div class="page-header">
   <div>
-    <h1 class="page-title">Create Tunnel</h1>
-    <p class="page-subtitle">Expose a local service through a public HTTPS domain</p>
+    <h1 class="page-title">{{ if .Edit }}Edit Tunnel{{ else }}Create Tunnel{{ end }}</h1>
+    <p class="page-subtitle">{{ if .Edit }}Modify routing, destination, TLS and authentication settings{{ else }}Expose a local service through a public HTTPS domain{{ end }}</p>
   </div>
-  <a class="button button-muted" href="/tunnels">Back to Tunnels</a>
+  <div class="button-row">
+    {{ if .Edit }}
+    <a class="button button-muted" href="/tunnels/{{ .Tunnel.Domain }}">Back to Tunnel</a>
+    {{ else }}
+    <a class="button button-muted" href="/tunnels">Back to Tunnels</a>
+    {{ end }}
+  </div>
 </div>
 
 <div class="card">
@@ -12,13 +18,13 @@
     <div class="tunnel-adder">
       {{ if .User.IsAdmin }}
       <div class="verification-instructions">
-        <p><strong>Admin account:</strong> domain ownership verification is bypassed for administrators. No DNS TXT record is required to add a tunnel.</p>
+        <p><strong>Admin account:</strong> domain ownership verification is bypassed for administrators. No DNS TXT record is required to add or modify a tunnel.</p>
       </div>
       {{ else }}
       <div class="verification-instructions">
         <p><strong>Domain ownership verification</strong></p>
         <p>
-          Before adding a tunnel, prove you control the domain by creating this DNS
+          Before adding a tunnel{{ if .Edit }} or changing its domain{{ end }}, prove you control the domain by creating this DNS
           TXT record with your DNS provider:
         </p>
         <pre>Name:  {{.VerificationRecordName}}
@@ -32,21 +38,22 @@ Value: {{.VerificationValue}}</pre>
       </div>
       {{ end }}
 
-      <form action="/tunnels" method="POST">
+      <form action="{{ if .Edit }}/edit-tunnel{{ else }}/tunnels{{ end }}" method="POST">
         <div class="form-grid">
           <div class="input form-group form-group--full">
             <p>Enter the domain you want to expose below.</p>
             <label for="domain">Domain</label>
-            <input type="text" id="domain" name="domain" value="{{$.Domain}}" placeholder="app.example.com" required>
-            <input type="hidden" id="tunnel-owner" name="owner" value="{{$.UserId}}">
+            <input type="text" id="domain" name="domain" value="{{ .Domain }}" placeholder="app.example.com" required>
+            <input type="hidden" id="tunnel-owner" name="owner" value="{{ .UserId }}">
+            {{ if .Edit }}<input type="hidden" id="original-domain" name="original-domain" value="{{ .Tunnel.Domain }}">{{ end }}
           </div>
 
           <div class="input form-group">
             <label for="client-name">Client Name</label>
             <select id="client-name" name="client-name">
-              <option value="none">No client</option>
+              <option value=""{{ if or (eq .Tunnel.ClientName "") (eq .Tunnel.ClientName "none") }} selected{{ end }}>No client</option>
               {{range $id, $client := (index $.Users $.UserId).Clients}}
-              <option value="{{$id}}">{{$id}}</option>
+              <option value="{{$id}}"{{ if eq $.Tunnel.ClientName $id }} selected{{ end }}>{{$id}}</option>
               {{end}}
             </select>
           </div>
@@ -54,45 +61,45 @@ Value: {{.VerificationValue}}</pre>
           <div class="input form-group">
             <label for="tls-termination">TLS Termination</label>
             <select id="tls-termination" name="tls-termination">
-              <option value="server">Server HTTPS</option>
-              <option value="server-tls">Server raw TLS</option>
-              <option value="passthrough">Passthrough</option>
+              <option value="server"{{ if eq .Tunnel.TlsTermination "server" }} selected{{ end }}>Server HTTPS</option>
+              <option value="server-tls"{{ if eq .Tunnel.TlsTermination "server-tls" }} selected{{ end }}>Server raw TLS</option>
+              <option value="passthrough"{{ if eq .Tunnel.TlsTermination "passthrough" }} selected{{ end }}>Passthrough</option>
             </select>
           </div>
 
           <div class="input form-group">
             <label for="client-addr">Client Address</label>
-            <input type="text" id="client-addr" name="client-addr" value="127.0.0.1" placeholder="127.0.0.1">
+            <input type="text" id="client-addr" name="client-addr" value="{{ if .Tunnel.ClientAddress }}{{ .Tunnel.ClientAddress }}{{ else }}127.0.0.1{{ end }}" placeholder="127.0.0.1">
             <span class="form-hint">Address on the connector machine that will receive tunnel streams.</span>
           </div>
 
           <div class="input form-group">
             <label for="client-port">Client Port</label>
-            <input type="text" id="client-port" name="client-port" placeholder="3000">
+            <input type="text" id="client-port" name="client-port" value="{{ if .Tunnel.ClientPort }}{{ .Tunnel.ClientPort }}{{ end }}" placeholder="3000">
             <span class="form-hint">Local backend port, for example 3000 or 8080.</span>
           </div>
 
           <div class="input form-group form-group--full">
             <label class="checkbox-row" for="password-protect">
-              <input type="checkbox" id="password-protect" name="password-protect">
+              <input type="checkbox" id="password-protect" name="password-protect"{{ if or .Tunnel.AuthUsername .Tunnel.AuthPassword }} checked{{ end }}>
               <span>Password protect this tunnel with HTTP basic auth</span>
             </label>
             <div id="login-inputs" class="form-grid">
               <div class="form-group">
                 <label for="username">Username</label>
-                <input type="text" id="username" name="username">
+                <input type="text" id="username" name="username" value="{{ .Tunnel.AuthUsername }}">
               </div>
               <div class="form-group">
                 <label for="password">Password</label>
-                <input type="password" id="password" name="password">
+                <input type="password" id="password" name="password"{{ if .Edit }} placeholder="Leave blank to keep current password"{{ end }}>
               </div>
             </div>
           </div>
         </div>
 
         <div class="form-actions">
-          <button class="button button-primary" type="submit">Create Tunnel</button>
-          <a class="button button-muted" href="/tunnels">Cancel</a>
+          <button class="button button-primary" type="submit">{{ if .Edit }}Save Changes{{ else }}Create Tunnel{{ end }}</button>
+          <a class="button button-muted" href="{{ if .Edit }}/tunnels/{{ .Tunnel.Domain }}{{ else }}/tunnels{{ end }}">Cancel</a>
         </div>
       </form>
     </div>

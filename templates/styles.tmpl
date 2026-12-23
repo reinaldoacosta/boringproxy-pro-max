@@ -983,7 +983,8 @@ input[type="checkbox"] {
   background: #f8faff;
 }
 
-#password-protect:checked ~ #login-inputs {
+#password-protect:checked ~ #login-inputs,
+.checkbox-row:has(#password-protect:checked) ~ #login-inputs {
   display: grid;
 }
 

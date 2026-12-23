@@ -6,6 +6,10 @@
   </div>
   <div class="button-row">
     <a class="button button-muted" href="/tunnels">Back to Tunnels</a>
+    <a class="button button-primary" href="/edit-tunnel?domain={{ $.Tunnel.Domain }}">
+      {{ template "icon_edit" }}
+      <span>Edit Tunnel</span>
+    </a>
     <a class="button button-danger" href="/confirm-delete-tunnel?domain={{ $.Tunnel.Domain }}">
       {{ template "icon_trash" }}
       <span>Delete Tunnel</span>

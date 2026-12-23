@@ -169,55 +169,14 @@ func (h *WebUiHandler) handleWebUiRequest(w http.ResponseWriter, r *http.Request
 		h.tmpl.ExecuteTemplate(w, "confirm.tmpl", data)
 
 	case "/edit-tunnel":
-		r.ParseForm()
-
-		domain := r.Form.Get("domain")
-
-		var users map[string]User
-
-		// TODO: handle security checks in api
-		if user.IsAdmin {
-			users = h.db.GetUsers()
-		} else {
-			users = make(map[string]User)
-			users[tokenData.Owner] = user
-		}
-
-		verificationToken, err := h.db.EnsureVerificationToken(tokenData.Owner)
-		if err != nil {
-			w.WriteHeader(500)
-			h.alertDialog(w, r, err.Error(), "/tunnels")
-			return
-		}
-
-		verificationRecordName := domainVerificationRecordPrefix + "<your-domain>"
-		if domain != "" {
-			verificationRecordName = domainVerificationRecordName(domain)
-		}
-
-		templateData := struct {
-			Domain                 string
-			UserId                 string
-			User                   User
-			Users                  map[string]User
-			VerificationToken      string
-			VerificationRecordName string
-			VerificationValue      string
-		}{
-			Domain:                 domain,
-			UserId:                 tokenData.Owner,
-			User:                   user,
-			Users:                  users,
-			VerificationToken:      verificationToken,
-			VerificationRecordName: verificationRecordName,
-			VerificationValue:      domainVerificationValue(verificationToken),
-		}
-
-		err = h.tmpl.ExecuteTemplate(w, "edit_tunnel.tmpl", templateData)
-		if err != nil {
-			w.WriteHeader(500)
-			io.WriteString(w, err.Error())
-			return
+		switch r.Method {
+		case "GET", "HEAD":
+			h.handleEditTunnel(w, r, tokenData, user)
+		case "POST":
+			h.handleUpdateTunnel(w, r, tokenData)
+		default:
+			w.WriteHeader(405)
+			h.alertDialog(w, r, "Invalid method for edit-tunnel", "/tunnels")
 		}
 
 	case "/delete-tunnel":
@@ -725,6 +684,100 @@ func (h *WebUiHandler) handleCreateTunnel(w http.ResponseWriter, r *http.Request
 
 		http.Redirect(w, r, result.redirectUrl, 303)
 	}
+}
+
+func (h *WebUiHandler) handleEditTunnel(w http.ResponseWriter, r *http.Request, tokenData TokenData, user User) {
+	r.ParseForm()
+	domain := strings.TrimSpace(r.Form.Get("domain"))
+
+	edit := false
+	var tunnel Tunnel
+	ownerId := tokenData.Owner
+	if domain != "" {
+		tun, err := h.api.GetTunnel(tokenData, url.Values{"domain": {domain}})
+		if err != nil {
+			w.WriteHeader(404)
+			h.alertDialog(w, r, err.Error(), "/tunnels")
+			return
+		}
+		edit = true
+		tunnel = tun
+		ownerId = tun.Owner
+		domain = tun.Domain
+	}
+
+	var users map[string]User
+	if user.IsAdmin {
+		users = h.db.GetUsers()
+	} else {
+		users = make(map[string]User)
+		users[tokenData.Owner] = user
+	}
+	if _, ok := users[ownerId]; !ok {
+		if ownerUser, ok := h.db.GetUser(ownerId); ok {
+			users[ownerId] = ownerUser
+		}
+	}
+
+	verificationToken, err := h.db.EnsureVerificationToken(tokenData.Owner)
+	if err != nil {
+		w.WriteHeader(500)
+		h.alertDialog(w, r, err.Error(), "/tunnels")
+		return
+	}
+
+	verificationRecordName := domainVerificationRecordPrefix + "<your-domain>"
+	if domain != "" {
+		verificationRecordName = domainVerificationRecordName(domain)
+	}
+
+	templateData := struct {
+		Domain                 string
+		UserId                 string
+		User                   User
+		Users                  map[string]User
+		Edit                   bool
+		Tunnel                 Tunnel
+		VerificationToken      string
+		VerificationRecordName string
+		VerificationValue      string
+	}{
+		Domain:                 domain,
+		UserId:                 ownerId,
+		User:                   user,
+		Users:                  users,
+		Edit:                   edit,
+		Tunnel:                 tunnel,
+		VerificationToken:      verificationToken,
+		VerificationRecordName: verificationRecordName,
+		VerificationValue:      domainVerificationValue(verificationToken),
+	}
+
+	if err := h.tmpl.ExecuteTemplate(w, "edit_tunnel.tmpl", templateData); err != nil {
+		w.WriteHeader(500)
+		io.WriteString(w, err.Error())
+	}
+}
+
+func (h *WebUiHandler) handleUpdateTunnel(w http.ResponseWriter, r *http.Request, tokenData TokenData) {
+	r.ParseForm()
+	form := make(url.Values, len(r.Form))
+	for k, v := range r.Form {
+		form[k] = append([]string(nil), v...)
+	}
+
+	tunnel, err := h.api.UpdateTunnel(tokenData, form)
+	if err != nil {
+		target := "/tunnels"
+		if original := form.Get("original-domain"); original != "" {
+			target = "/edit-tunnel?domain=" + url.QueryEscape(original)
+		}
+		w.WriteHeader(400)
+		h.alertDialog(w, r, err.Error(), target)
+		return
+	}
+
+	http.Redirect(w, r, "/tunnels/"+url.PathEscape(tunnel.Domain), 303)
 }
 
 func (h *WebUiHandler) sendLoginPage(w http.ResponseWriter, r *http.Request, code int) {

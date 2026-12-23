@@ -80,6 +80,9 @@
             </td>
             <td>
               <div class="actions-cell">
+                <a class="icon-action" href="/edit-tunnel?domain={{ .Domain }}" title="Edit tunnel" aria-label="Edit tunnel">
+                  {{ template "icon_edit" }}
+                </a>
                 <a class="icon-action" href="/tunnels/{{ .Domain }}" title="View tunnel" aria-label="View tunnel">
                   {{ template "icon_eye" }}
                 </a>
