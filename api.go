@@ -10,6 +10,7 @@ import (
 	"net/url"
 	"strconv"
 	"strings"
+	"time"
 )
 
 type Api struct {
@@ -19,6 +20,7 @@ type Api struct {
 	tunMan   *TunnelManager
 	sessions *SessionRegistry
 	metrics  *Metrics
+	logs     *LiveLogHub
 	mux      *http.ServeMux
 }
 
@@ -26,15 +28,119 @@ func NewApi(config *Config, db *Database, auth *Auth, tunMan *TunnelManager, ses
 
 	mux := http.NewServeMux()
 
-	api := &Api{config, db, auth, tunMan, sessions, metrics, mux}
+	api := &Api{
+		config:   config,
+		db:       db,
+		auth:     auth,
+		tunMan:   tunMan,
+		sessions: sessions,
+		metrics:  metrics,
+		logs:     NewLiveLogHub(),
+		mux:      mux,
+	}
 
 	mux.Handle("/tunnels", http.StripPrefix("/tunnels", http.HandlerFunc(api.handleTunnels)))
 	mux.HandleFunc("/metrics", api.handleMetrics)
+	mux.HandleFunc("/logs/stream", api.handleLogsStream)
 	mux.Handle("/users/", http.StripPrefix("/users", http.HandlerFunc(api.handleUsers)))
 	mux.Handle("/tokens/", http.StripPrefix("/tokens", http.HandlerFunc(api.handleTokens)))
 	mux.Handle("/clients/", http.StripPrefix("/clients", http.HandlerFunc(api.handleClients)))
 
 	return api
+}
+
+func (a *Api) authorizeLogsViewer(w http.ResponseWriter, r *http.Request) bool {
+	token, err := extractToken("access_token", r)
+	if err != nil {
+		w.WriteHeader(401)
+		io.WriteString(w, "No token provided")
+		return false
+	}
+	tokenData, exists := a.db.GetTokenData(token)
+	if !exists {
+		w.WriteHeader(403)
+		io.WriteString(w, "Not authorized")
+		return false
+	}
+	if tokenData.Client != "" {
+		w.WriteHeader(403)
+		io.WriteString(w, "Token cannot be used to view live logs")
+		return false
+	}
+	user, _ := a.db.GetUser(tokenData.Owner)
+	if !user.IsAdmin {
+		w.WriteHeader(403)
+		io.WriteString(w, "Not authorized")
+		return false
+	}
+	return true
+}
+
+func (a *Api) handleLogsStream(w http.ResponseWriter, r *http.Request) {
+	if r.Method != "GET" {
+		w.WriteHeader(405)
+		io.WriteString(w, "Invalid method for /logs/stream")
+		return
+	}
+	if !a.authorizeLogsViewer(w, r) {
+		return
+	}
+	if a.logs == nil {
+		w.WriteHeader(500)
+		io.WriteString(w, "Live logs are not available")
+		return
+	}
+
+	recent, ch, cancel := a.logs.SubscribeRecent(liveLogRecentOnConnect, liveLogSubscriberBuffer)
+	defer cancel()
+
+	w.Header().Set("Content-Type", "text/event-stream")
+	w.Header().Set("Cache-Control", "no-cache, no-transform")
+	w.Header().Set("Connection", "keep-alive")
+	w.Header().Set("X-Accel-Buffering", "no")
+	w.WriteHeader(http.StatusOK)
+
+	rc := http.NewResponseController(w)
+	if err := rc.Flush(); err != nil {
+		return
+	}
+
+	send := func(ev TrafficLogEvent) bool {
+		data, err := json.Marshal(ev)
+		if err != nil {
+			return true
+		}
+		if _, err := fmt.Fprintf(w, "id: %d\nevent: log\ndata: %s\n\n", ev.ID, data); err != nil {
+			return false
+		}
+		return rc.Flush() == nil
+	}
+
+	for _, ev := range recent {
+		if !send(ev) {
+			return
+		}
+	}
+
+	heartbeat := time.NewTicker(15 * time.Second)
+	defer heartbeat.Stop()
+	for {
+		select {
+		case <-r.Context().Done():
+			return
+		case ev := <-ch:
+			if !send(ev) {
+				return
+			}
+		case <-heartbeat.C:
+			if _, err := io.WriteString(w, ": keep-alive\n\n"); err != nil {
+				return
+			}
+			if err := rc.Flush(); err != nil {
+				return
+			}
+		}
+	}
 }
 
 func (a *Api) handleMetrics(w http.ResponseWriter, r *http.Request) {

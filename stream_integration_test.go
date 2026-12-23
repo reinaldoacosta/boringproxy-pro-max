@@ -113,6 +113,7 @@ func newTestStack(t *testing.T) *testStack {
 		db:       db,
 		sessions: sessions,
 		metrics:  metrics,
+		logs:     NewLiveLogHub(),
 	}
 	transport, err := NewQUICTransport("127.0.0.1:0", serverTLS, defaultQUICConfig())
 	if err != nil {

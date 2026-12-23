@@ -22,6 +22,7 @@ type Server struct {
 	sessionTransport SessionTransport
 	sessions         *SessionRegistry
 	metrics          *Metrics
+	logs             *LiveLogHub
 	behindProxy      bool
 	certConfig       *certmagic.Config
 	auth             *Auth
@@ -149,6 +150,20 @@ func (p *Server) serveTCPTunnelTLS(tlsConn *tls.Conn) {
 }
 
 func (p *Server) serveRawStream(conn net.Conn, tunnel Tunnel) {
+	start := time.Now()
+	kind := logKindStream
+	if tunnel.TlsTermination == "server-tls" {
+		kind = logKindTLS
+	}
+	base := TrafficLogEvent{
+		Kind:     kind,
+		Domain:   tunnel.Domain,
+		Owner:    tunnel.Owner,
+		Client:   tunnel.ClientName,
+		Target:   tunnelTarget(tunnel),
+		ClientIP: clientIPFromAddr(conn.RemoteAddr()),
+	}
+
 	ctx, cancel := context.WithTimeout(context.Background(), streamOpenTimeout)
 	stream, err := p.sessions.OpenStream(ctx, tunnel.Owner, tunnel.ClientName, StreamHeader{
 		Kind:   streamKindTCP,
@@ -159,11 +174,33 @@ func (p *Server) serveRawStream(conn net.Conn, tunnel Tunnel) {
 		if p.metrics != nil {
 			p.metrics.StreamOpenErrors.Add(1)
 		}
+		if p.logs != nil {
+			ev := base
+			ev.Event = "error"
+			ev.Message = truncateString(err.Error(), 512)
+			p.logs.Add(ev)
+		}
 		_ = conn.Close()
 		return
 	}
 
-	proxyBidirectional(conn, stream, p.metrics)
+	if p.logs != nil {
+		ev := base
+		ev.Event = "open"
+		p.logs.Add(ev)
+	}
+
+	proxyBidirectionalTracked(conn, stream, p.metrics, func(bytesUp, bytesDown int64) {
+		if p.logs == nil {
+			return
+		}
+		ev := base
+		ev.Event = "close"
+		ev.BytesIn = bytesUp
+		ev.BytesOut = bytesDown
+		ev.DurationMS = time.Since(start).Milliseconds()
+		p.logs.Add(ev)
+	})
 }
 
 // serveTunnelSessions accepts outbound connector sessions and authenticates

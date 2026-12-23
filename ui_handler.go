@@ -144,6 +144,8 @@ func (h *WebUiHandler) handleWebUiRequest(w http.ResponseWriter, r *http.Request
 
 	case "/":
 		h.handleDashboard(w, r, tokenData, user)
+	case "/logs":
+		h.handleLogs(w, r, tokenData, user)
 	case "/tunnels":
 		h.handleTunnels(w, r, tokenData, user)
 	case "/confirm-delete-tunnel":
@@ -595,6 +597,30 @@ func (h *WebUiHandler) handleLogin(w http.ResponseWriter, r *http.Request) {
 
 	h.setLoginCookie(w, token)
 	http.Redirect(w, r, "/", 303)
+}
+
+func (h *WebUiHandler) handleLogs(w http.ResponseWriter, r *http.Request, tokenData TokenData, user User) {
+	if r.Method != "GET" && r.Method != "HEAD" {
+		w.WriteHeader(405)
+		h.alertDialog(w, r, "Invalid method for logs", "/logs")
+		return
+	}
+	if !user.IsAdmin {
+		w.WriteHeader(403)
+		h.alertDialog(w, r, "Admin access required", "/")
+		return
+	}
+	data := struct {
+		Head template.HTML
+		User User
+	}{
+		Head: h.headHtml,
+		User: user,
+	}
+	if err := h.tmpl.ExecuteTemplate(w, "logs.tmpl", data); err != nil {
+		w.WriteHeader(500)
+		io.WriteString(w, err.Error())
+	}
 }
 
 func (h *WebUiHandler) handleTunnels(w http.ResponseWriter, r *http.Request, tokenData TokenData, user User) {

@@ -13,6 +13,8 @@
           active = "tokens";
         } else if (path.indexOf("/users") === 0) {
           active = "users";
+        } else if (path.indexOf("/logs") === 0) {
+          active = "logs";
         }
         document.querySelectorAll(".nav-item[data-nav]").forEach(function (item) {
           if (item.getAttribute("data-nav") === active) {

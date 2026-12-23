@@ -3,7 +3,7 @@
   <head>
     <meta charset="utf-8">
     <meta name="viewport" content="width=device-width, initial-scale=1" />
-    <meta name="theme-color" content="#0a0c17">
+    <meta name="theme-color" content="#f5f7fb">
     <title>boringproxy</title>
     <link rel="icon" href="/logo.png">
     <style>
@@ -53,6 +53,10 @@
           <a class="nav-item" href="/api/metrics" target="_blank" rel="noopener">
             {{ template "icon_logs" }}
             <span>Metrics</span>
+          </a>
+          <a class="nav-item" data-nav="logs" href="/logs">
+            {{ template "icon_logs" }}
+            <span>Logs</span>
           </a>
           {{ end }}
         </nav>

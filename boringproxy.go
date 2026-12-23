@@ -159,6 +159,7 @@ func Listen() {
 		tunMan:       tunMan,
 		sessions:     sessions,
 		metrics:      metrics,
+		logs:         api.logs,
 		behindProxy:  *behindProxy,
 		certConfig:   certConfig,
 		auth:         auth,

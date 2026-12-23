@@ -1,0 +1,329 @@
+{{ template "header.tmpl" . }}
+<div class="page-header">
+  <div>
+    <h1 class="page-title">Live Logs</h1>
+    <p class="page-subtitle">Real-time routes, data transfers, and WebSocket messages across all applications</p>
+  </div>
+</div>
+
+<div class="card logs-card">
+  <div class="card-header">
+    <div class="card-heading">
+      <div class="card-icon">{{ template "icon_logs" }}</div>
+      <div>
+        <h2 class="card-title">Live Traffic</h2>
+        <p class="card-subtitle" id="logs-status">Press Live to start streaming events</p>
+      </div>
+    </div>
+    <div class="live-controls">
+      <span class="logs-legend">↑ client → app · ↓ app → client</span>
+      <select id="log-filter" class="log-filter" aria-label="Filter log type">
+        <option value="all">All events</option>
+        <option value="http">HTTP</option>
+        <option value="ws">WebSocket</option>
+        <option value="stream">Streams</option>
+      </select>
+      <button type="button" class="button button-muted" id="logs-clear">Clear</button>
+      <button type="button" class="button live-button" id="logs-live" aria-pressed="false">
+        <span class="live-dot"></span>
+        <span>Live</span>
+      </button>
+    </div>
+  </div>
+  <div class="card-body card-body--flush">
+    <div class="logs-table-wrap" id="logs-scroll">
+      <table class="logs-table" aria-label="Live traffic logs">
+        <thead>
+          <tr>
+            <th>Time</th>
+            <th>Type</th>
+            <th>Application</th>
+            <th>Route / Request</th>
+            <th>Status</th>
+            <th>Client</th>
+            <th>Data</th>
+            <th>Details</th>
+          </tr>
+        </thead>
+        <tbody id="logs-body"></tbody>
+      </table>
+      <div class="logs-empty" id="logs-empty">
+        <strong>No events yet</strong>
+        Click the Live button to start streaming real-time traffic from all applications.
+      </div>
+    </div>
+  </div>
+</div>
+
+<script>
+  (function () {
+    var liveBtn = document.getElementById("logs-live");
+    var clearBtn = document.getElementById("logs-clear");
+    var filterEl = document.getElementById("log-filter");
+    var body = document.getElementById("logs-body");
+    var empty = document.getElementById("logs-empty");
+    var scroll = document.getElementById("logs-scroll");
+    var statusEl = document.getElementById("logs-status");
+    var source = null;
+    var lastId = 0;
+    var maxRows = 500;
+
+    function setStatus(text) {
+      if (statusEl) {
+        statusEl.textContent = text;
+      }
+    }
+
+    function formatBytes(value) {
+      var n = Number(value) || 0;
+      if (n < 1024) {
+        return n + " B";
+      }
+      var units = ["KB", "MB", "GB", "TB"];
+      var i = -1;
+      do {
+        n = n / 1024;
+        i++;
+      } while (n >= 1024 && i < units.length - 1);
+      return (n >= 10 ? n.toFixed(0) : n.toFixed(1)) + " " + units[i];
+    }
+
+    function formatTime(value) {
+      var d = value ? new Date(value) : new Date();
+      if (isNaN(d.getTime())) {
+        d = new Date();
+      }
+      function pad(x, len) {
+        return String(x).padStart(len || 2, "0");
+      }
+      return pad(d.getHours()) + ":" + pad(d.getMinutes()) + ":" + pad(d.getSeconds()) + "." + pad(d.getMilliseconds(), 3);
+    }
+
+    function makeCell(className) {
+      var td = document.createElement("td");
+      if (className) {
+        td.className = className;
+      }
+      return td;
+    }
+
+    function kindLabel(kind) {
+      if (kind === "http") return "HTTP";
+      if (kind === "ws") return "WS";
+      if (kind === "stream") return "TCP";
+      if (kind === "tls") return "TLS";
+      return String(kind || "event").toUpperCase();
+    }
+
+    function addEvent(ev) {
+      if (!ev || typeof ev.id !== "number") {
+        return;
+      }
+      if (ev.id <= lastId) {
+        return;
+      }
+      lastId = ev.id;
+
+      var kind = ev.kind || "event";
+      var tr = document.createElement("tr");
+      tr.dataset.kind = kind;
+      if (filterEl.value !== "all" && filterEl.value !== kind) {
+        tr.hidden = true;
+      }
+
+      var timeCell = makeCell("log-time");
+      timeCell.textContent = formatTime(ev.time);
+      tr.appendChild(timeCell);
+
+      var typeCell = makeCell("log-type");
+      var badge = document.createElement("span");
+      badge.className = "log-badge kind-" + kind;
+      badge.textContent = kindLabel(kind);
+      typeCell.appendChild(badge);
+      if (ev.event) {
+        var eventLabel = document.createElement("div");
+        eventLabel.className = "log-sub";
+        eventLabel.textContent = ev.event;
+        typeCell.appendChild(eventLabel);
+      }
+      tr.appendChild(typeCell);
+
+      var appCell = makeCell();
+      var appName = document.createElement("div");
+      appName.className = "log-app";
+      appName.textContent = ev.domain || "—";
+      appCell.appendChild(appName);
+      var appParts = [];
+      if (ev.owner) appParts.push(ev.owner);
+      if (ev.client) appParts.push(ev.client);
+      if (appParts.length) {
+        var appSub = document.createElement("div");
+        appSub.className = "log-sub";
+        appSub.textContent = appParts.join(" / ");
+        appCell.appendChild(appSub);
+      }
+      tr.appendChild(appCell);
+
+      var routeCell = makeCell();
+      var routeText = "";
+      if (ev.method || ev.path) {
+        routeText = (ev.method ? ev.method + " " : "") + (ev.path || "");
+      } else if (ev.target) {
+        routeText = ev.target;
+      } else {
+        routeText = ev.event || "—";
+      }
+      var routeEl = document.createElement("div");
+      routeEl.className = "log-route";
+      routeEl.textContent = routeText;
+      routeCell.appendChild(routeEl);
+      if (ev.target && (ev.method || ev.path)) {
+        var targetSub = document.createElement("div");
+        targetSub.className = "log-sub";
+        targetSub.textContent = "→ " + ev.target;
+        routeCell.appendChild(targetSub);
+      }
+      tr.appendChild(routeCell);
+
+      var statusCell = makeCell();
+      if (ev.status) {
+        var statusBadge = document.createElement("span");
+        var group = Math.floor(ev.status / 100);
+        statusBadge.className = "log-status st-" + group;
+        statusBadge.textContent = String(ev.status);
+        statusCell.appendChild(statusBadge);
+      } else {
+        statusCell.className = "log-sub";
+        statusCell.textContent = ev.event || "—";
+      }
+      tr.appendChild(statusCell);
+
+      var clientCell = makeCell("log-client");
+      clientCell.textContent = ev.client_ip || "—";
+      tr.appendChild(clientCell);
+
+      var dataCell = makeCell("log-data");
+      var bytesIn = Number(ev.bytes_in) || 0;
+      var bytesOut = Number(ev.bytes_out) || 0;
+      if (bytesIn || bytesOut) {
+        var inSpan = document.createElement("span");
+        inSpan.className = "log-dir-in";
+        inSpan.textContent = "↑ " + formatBytes(bytesIn);
+        var outSpan = document.createElement("span");
+        outSpan.className = "log-dir-out";
+        outSpan.textContent = " ↓ " + formatBytes(bytesOut);
+        dataCell.appendChild(inSpan);
+        dataCell.appendChild(outSpan);
+      } else {
+        dataCell.textContent = "—";
+      }
+      if (ev.duration_ms) {
+        var dur = document.createElement("span");
+        dur.className = "log-duration";
+        dur.textContent = ev.duration_ms + " ms";
+        dataCell.appendChild(dur);
+      }
+      tr.appendChild(dataCell);
+
+      var detailsCell = makeCell("log-details");
+      if (ev.direction) {
+        var dirEl = document.createElement("span");
+        dirEl.className = "log-dir";
+        dirEl.textContent = ev.direction === "in" ? "↑ client→app" : "↓ app→client";
+        detailsCell.appendChild(dirEl);
+      }
+      if (ev.message) {
+        var msgEl = document.createElement("span");
+        msgEl.textContent = ev.message;
+        detailsCell.appendChild(msgEl);
+      } else if (!ev.direction) {
+        if (ev.proto && ev.target) {
+          detailsCell.textContent = ev.proto + " → " + ev.target;
+        } else if (ev.target) {
+          detailsCell.textContent = "→ " + ev.target;
+        } else {
+          detailsCell.textContent = ev.event || "—";
+        }
+      }
+      tr.appendChild(detailsCell);
+
+      var nearBottom = scroll.scrollHeight - scroll.scrollTop - scroll.clientHeight < 120;
+      body.appendChild(tr);
+      while (body.children.length > maxRows) {
+        body.removeChild(body.firstElementChild);
+      }
+      empty.hidden = true;
+      if (nearBottom) {
+        scroll.scrollTop = scroll.scrollHeight;
+      }
+    }
+
+    function connect() {
+      if (source) {
+        return;
+      }
+      liveBtn.classList.add("is-live");
+      liveBtn.setAttribute("aria-pressed", "true");
+      setStatus("Connecting to live log stream…");
+      source = new EventSource("/api/logs/stream");
+      source.onopen = function () {
+        if (source) {
+          setStatus("Streaming live events");
+        }
+      };
+      source.onerror = function () {
+        if (source) {
+          setStatus("Connection lost — reconnecting…");
+        }
+      };
+      source.onmessage = function (event) {
+        var data;
+        try {
+          data = JSON.parse(event.data);
+        } catch (err) {
+          return;
+        }
+        addEvent(data);
+      };
+    }
+
+    function disconnect() {
+      if (source) {
+        source.close();
+        source = null;
+      }
+      liveBtn.classList.remove("is-live");
+      liveBtn.setAttribute("aria-pressed", "false");
+      setStatus("Live stream stopped");
+    }
+
+    liveBtn.addEventListener("click", function () {
+      if (source) {
+        disconnect();
+      } else {
+        connect();
+      }
+    });
+
+    clearBtn.addEventListener("click", function () {
+      while (body.firstChild) {
+        body.removeChild(body.firstChild);
+      }
+      empty.hidden = false;
+    });
+
+    filterEl.addEventListener("change", function () {
+      var value = filterEl.value;
+      Array.prototype.forEach.call(body.children, function (row) {
+        row.hidden = value !== "all" && row.dataset.kind !== value;
+      });
+    });
+
+    window.addEventListener("beforeunload", function () {
+      if (source) {
+        source.close();
+      }
+    });
+  })();
+</script>
+{{ template "footer.tmpl" . }}

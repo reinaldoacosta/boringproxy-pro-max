@@ -9,6 +9,7 @@ import (
 	"io"
 	"net"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/quic-go/quic-go"
@@ -215,12 +216,21 @@ func copyHalfClose(dst net.Conn, src net.Conn) (int64, error) {
 // proxyBidirectional copies bytes both ways between two connections, retaining
 // TCP half-close semantics so long-lived protocols and streaming responses work.
 func proxyBidirectional(a net.Conn, b net.Conn, metrics *Metrics) {
+	proxyBidirectionalTracked(a, b, metrics, nil)
+}
+
+// proxyBidirectionalTracked is proxyBidirectional with an optional completion
+// callback receiving bytes copied a->b (up) and b->a (down).
+func proxyBidirectionalTracked(a net.Conn, b net.Conn, metrics *Metrics, onDone func(bytesUp, bytesDown int64)) {
+	var bytesUp atomic.Int64
+	var bytesDown atomic.Int64
 	var wg sync.WaitGroup
 	wg.Add(2)
 
 	go func() {
 		defer wg.Done()
 		n, _ := copyHalfClose(b, a)
+		bytesUp.Add(n)
 		if metrics != nil {
 			metrics.BytesUp.Add(uint64(n))
 		}
@@ -229,6 +239,7 @@ func proxyBidirectional(a net.Conn, b net.Conn, metrics *Metrics) {
 	go func() {
 		defer wg.Done()
 		n, _ := copyHalfClose(a, b)
+		bytesDown.Add(n)
 		if metrics != nil {
 			metrics.BytesDown.Add(uint64(n))
 		}
@@ -237,6 +248,9 @@ func proxyBidirectional(a net.Conn, b net.Conn, metrics *Metrics) {
 	wg.Wait()
 	_ = a.Close()
 	_ = b.Close()
+	if onDone != nil {
+		onDone(bytesUp.Load(), bytesDown.Load())
+	}
 }
 
 var errNoConnectorSession = errors.New("no connected client session for tunnel")

@@ -8,7 +8,9 @@ import (
 	"net"
 	"net/http"
 	"net/http/httputil"
+	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -147,6 +149,9 @@ func newTunnelProxy(tunnel Tunnel, sessions *SessionRegistry, metrics *Metrics, 
 			if metrics != nil {
 				metrics.HTTPProxyErrors.Add(1)
 			}
+			if lw, ok := w.(*logResponseWriter); ok {
+				lw.proxyError = err.Error()
+			}
 			w.WriteHeader(http.StatusBadGateway)
 			_, _ = io.WriteString(w, err.Error())
 		},
@@ -213,9 +218,86 @@ func (p *Server) serveHTTPProxy(w http.ResponseWriter, r *http.Request, tunnel T
 		r.Header.Del("Proxy-Authorization")
 	}
 
+	start := time.Now()
+	baseEvent := TrafficLogEvent{
+		Domain:   tunnel.Domain,
+		Owner:    tunnel.Owner,
+		Client:   tunnel.ClientName,
+		Target:   tunnelTarget(tunnel),
+		ClientIP: clientIPForRequest(r, p.behindProxy),
+		Method:   r.Method,
+		Path:     requestPath(r),
+		Proto:    r.Proto,
+	}
+	isWebSocket := strings.EqualFold(strings.TrimSpace(r.Header.Get("Upgrade")), "websocket")
+
+	var requestBytes atomic.Int64
+	if r.Body != nil && r.Body != http.NoBody {
+		r.Body = &countingReadCloser{r: r.Body, n: &requestBytes}
+	}
+
+	lw := &logResponseWriter{ResponseWriter: w}
+	var wsConn *wsLoggingConn
+	if p.logs != nil && isWebSocket {
+		lw.wrapHijack = func(conn net.Conn) net.Conn {
+			wsConn = newWSLoggingConn(conn, func(direction string, msg wsMessage) {
+				if p.logs == nil {
+					return
+				}
+				ev := baseEvent
+				ev.Kind = logKindWS
+				ev.Event = "message"
+				ev.Direction = direction
+				if direction == "in" {
+					ev.BytesIn = msg.Size
+				} else {
+					ev.BytesOut = msg.Size
+				}
+				ev.Message = formatWSMessage(msg)
+				p.logs.Add(ev)
+			})
+			open := baseEvent
+			open.Kind = logKindWS
+			open.Event = "open"
+			open.Status = http.StatusSwitchingProtocols
+			p.logs.Add(open)
+			return wsConn
+		}
+	}
+
 	if p.metrics != nil {
 		p.metrics.HTTPRequests.Add(1)
 	}
 
-	p.getTunnelProxy(tunnel).handler.ServeHTTP(w, r)
+	p.getTunnelProxy(tunnel).handler.ServeHTTP(lw, r)
+
+	if p.logs == nil {
+		return
+	}
+	status := lw.status
+	if status == 0 {
+		if lw.hijacked {
+			status = http.StatusSwitchingProtocols
+		} else {
+			status = http.StatusOK
+		}
+	}
+	ev := baseEvent
+	ev.Status = status
+	ev.DurationMS = time.Since(start).Milliseconds()
+	if isWebSocket && lw.hijacked {
+		ev.Kind = logKindWS
+		ev.Event = "close"
+		if wsConn != nil {
+			ev.BytesIn = wsConn.bytesIn.Load()
+			ev.BytesOut = wsConn.bytesOut.Load()
+		}
+	} else {
+		ev.Kind = logKindHTTP
+		ev.Event = "complete"
+		ev.BytesIn = requestBytes.Load()
+		ev.BytesOut = lw.bytes
+		ev.Message = truncateString(lw.proxyError, 1000)
+	}
+	p.logs.Add(ev)
 }
