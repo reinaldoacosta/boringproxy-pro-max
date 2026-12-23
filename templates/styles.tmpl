@@ -1263,13 +1263,11 @@ input[type="checkbox"] {
 
 /* Live logs */
 .logs-card .card-header {
-  flex-direction: column;
   align-items: center;
-  text-align: center;
 }
 
-.logs-card .card-heading {
-  justify-content: center;
+.logs-card:not(.has-events) .logs-table {
+  display: none;
 }
 
 .logs-card .live-button {
@@ -1280,7 +1278,6 @@ input[type="checkbox"] {
 .live-controls {
   display: flex;
   align-items: center;
-  justify-content: center;
   gap: 10px;
   flex-wrap: wrap;
 }
@@ -1543,9 +1540,23 @@ input[type="checkbox"] {
 }
 
 .logs-empty {
-  padding: 46px 20px;
+  padding: 56px 20px;
   text-align: center;
   color: var(--muted);
+}
+
+.logs-empty .live-button {
+  margin-top: 18px;
+}
+
+.logs-empty.is-streaming {
+  padding: 16px 20px;
+}
+
+.logs-empty.is-streaming .logs-empty-icon,
+.logs-empty.is-streaming > strong,
+.logs-empty.is-streaming > p {
+  display: none;
 }
 
 .logs-empty-icon {

@@ -614,6 +614,8 @@ func TestLogsTemplateRendersLightTheme(t *testing.T) {
 		`id="logs-live"`,
 		`id="logs-body"`,
 		`/api/logs/stream`,
+		`Start live logs`,
+		`M8 5v14l11-7z`,
 		`addEventListener("log", handleEvent)`,
 		`source.onmessage = handleEvent`,
 		`data-nav="logs"`,

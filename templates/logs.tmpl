@@ -15,10 +15,6 @@
         <p class="card-subtitle" id="logs-status">Press Live to start streaming events</p>
       </div>
     </div>
-    <button type="button" class="button live-button" id="logs-live" aria-pressed="false">
-      <span class="live-dot"></span>
-      <span>Live</span>
-    </button>
     <div class="live-controls">
       <span class="logs-legend">↑ client → app · ↓ app → client</span>
       <select id="log-filter" class="log-filter" aria-label="Filter log type">
@@ -32,6 +28,15 @@
   </div>
   <div class="card-body card-body--flush">
     <div class="logs-table-wrap" id="logs-scroll">
+      <div class="logs-empty" id="logs-empty">
+        <div class="logs-empty-icon">{{ template "icon_logs" }}</div>
+        <strong>Start live logs</strong>
+        <p>Click Live to start streaming real-time traffic from all applications.</p>
+        <button type="button" class="button live-button" id="logs-live" aria-pressed="false">
+          {{ template "icon_play" }}
+          <span>Live</span>
+        </button>
+      </div>
       <table class="logs-table" aria-label="Live traffic logs">
         <thead>
           <tr>
@@ -47,11 +52,6 @@
         </thead>
         <tbody id="logs-body"></tbody>
       </table>
-      <div class="logs-empty" id="logs-empty">
-        <div class="logs-empty-icon">{{ template "icon_logs" }}</div>
-        <strong>Start live logs</strong>
-        <p>Click Live to start streaming real-time traffic from all applications.</p>
-      </div>
     </div>
   </div>
 </div>
@@ -63,6 +63,7 @@
     var filterEl = document.getElementById("log-filter");
     var body = document.getElementById("logs-body");
     var empty = document.getElementById("logs-empty");
+    var card = document.querySelector(".logs-card");
     var scroll = document.getElementById("logs-scroll");
     var statusEl = document.getElementById("logs-status");
     var source = null;
@@ -253,7 +254,10 @@
       while (body.children.length > maxRows) {
         body.removeChild(body.firstElementChild);
       }
-      empty.hidden = true;
+      empty.classList.add("is-streaming");
+      if (card) {
+        card.classList.add("has-events");
+      }
       if (nearBottom) {
         scroll.scrollTop = scroll.scrollHeight;
       }
@@ -312,7 +316,10 @@
       while (body.firstChild) {
         body.removeChild(body.firstChild);
       }
-      empty.hidden = false;
+      empty.classList.remove("is-streaming");
+      if (card) {
+        card.classList.remove("has-events");
+      }
     });
 
     filterEl.addEventListener("change", function () {
