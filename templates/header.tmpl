@@ -4,8 +4,8 @@
     <meta charset="utf-8">
     <meta name="viewport" content="width=device-width, initial-scale=1" />
     <meta name="theme-color" content="#f5f7fb">
-    <title>boringproxy</title>
-    <link rel="icon" href="/logo.png">
+    <title>{{ if .PageTitle }}{{ .PageTitle }} | Boringproxy Pro Max{{ else }}Boringproxy Pro Max{{ end }}</title>
+    <link rel="icon" href="/favicon.ico" type="image/x-icon">
     <style>
       {{ template "styles.tmpl" }}
     </style>

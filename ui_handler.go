@@ -16,7 +16,7 @@ import (
 	"time"
 )
 
-//go:embed logo.png templates icon.webp
+//go:embed logo.png templates icon.webp favicon.ico
 var fs embed.FS
 
 type WebUiHandler struct {
@@ -37,6 +37,7 @@ type ReqResult struct {
 
 type ConfirmData struct {
 	Head       template.HTML
+	PageTitle  string
 	Message    string
 	ConfirmUrl string
 	CancelUrl  string
@@ -94,6 +95,17 @@ func (h *WebUiHandler) handleWebUiRequest(w http.ResponseWriter, r *http.Request
 		w.Header().Set("Content-Type", "image/webp")
 		w.Header().Set("Cache-Control", "public, max-age=86400")
 		_, _ = w.Write(icon)
+		return
+	}
+	if r.URL.Path == "/favicon.ico" {
+		favicon, err := fs.ReadFile("favicon.ico")
+		if err != nil {
+			http.NotFound(w, r)
+			return
+		}
+		w.Header().Set("Content-Type", "image/x-icon")
+		w.Header().Set("Cache-Control", "public, max-age=86400")
+		_, _ = w.Write(favicon)
 		return
 	}
 
@@ -171,6 +183,7 @@ func (h *WebUiHandler) handleWebUiRequest(w http.ResponseWriter, r *http.Request
 
 		data := &ConfirmData{
 			Head:       h.headHtml,
+			PageTitle:  "Confirm Delete Tunnel",
 			Message:    fmt.Sprintf("Are you sure you want to delete %s?", domain),
 			ConfirmUrl: fmt.Sprintf("/delete-tunnel?domain=%s", domain),
 			CancelUrl:  "/tunnels",
@@ -225,11 +238,13 @@ func (h *WebUiHandler) handleWebUiRequest(w http.ResponseWriter, r *http.Request
 		}
 
 		templateData := struct {
-			Owner string
-			User  User
+			PageTitle string
+			Owner     string
+			User      User
 		}{
-			Owner: owner,
-			User:  addTokenUser,
+			PageTitle: "Add Token",
+			Owner:     owner,
+			User:      addTokenUser,
 		}
 
 		err := h.tmpl.ExecuteTemplate(w, "add_token_client.tmpl", templateData)
@@ -264,6 +279,7 @@ func (h *WebUiHandler) handleWebUiRequest(w http.ResponseWriter, r *http.Request
 
 		data := &ConfirmData{
 			Head:       h.headHtml,
+			PageTitle:  "Confirm Logout",
 			Message:    "Are you sure you want to log out?",
 			ConfirmUrl: "/logout",
 			CancelUrl:  "/",
@@ -327,11 +343,13 @@ func (h *WebUiHandler) handleWebUiRequest(w http.ResponseWriter, r *http.Request
 			}
 
 			templateData := struct {
-				User   User
-				Tunnel Tunnel
+				PageTitle string
+				User      User
+				Tunnel    Tunnel
 			}{
-				User:   user,
-				Tunnel: tunnel,
+				PageTitle: "Tunnel Details",
+				User:      user,
+				Tunnel:    tunnel,
 			}
 
 			err = h.tmpl.ExecuteTemplate(w, "tunnel.tmpl", templateData)
@@ -402,6 +420,7 @@ func (h *WebUiHandler) handleTokens(w http.ResponseWriter, r *http.Request, user
 		}
 
 		templateData := struct {
+			PageTitle  string
 			Tokens     map[string]TokenData
 			TokenViews []tokenView
 			User       User
@@ -409,6 +428,7 @@ func (h *WebUiHandler) handleTokens(w http.ResponseWriter, r *http.Request, user
 			QrCodes    map[string]template.URL
 			LoginLinks map[string]string
 		}{
+			PageTitle:  "Tokens",
 			Tokens:     tokens,
 			TokenViews: buildTokenViews(tokens, qrCodes, loginLinks),
 			User:       user,
@@ -469,11 +489,13 @@ func (h *WebUiHandler) handleClients(w http.ResponseWriter, r *http.Request, use
 			sessions = h.api.sessions
 		}
 		templateData := struct {
+			PageTitle   string
 			User        User
 			Users       map[string]User
 			Clients     map[string]DbClient
 			ClientViews []clientView
 		}{
+			PageTitle:   "Clients",
 			User:        user,
 			Users:       users,
 			Clients:     clients,
@@ -584,13 +606,15 @@ func (h *WebUiHandler) handleLogs(w http.ResponseWriter, r *http.Request, tokenD
 		logsMetrics = buildMetricsView(h.api.metrics, h.api.sessions)
 	}
 	data := struct {
-		Head    template.HTML
-		User    User
-		Metrics metricsView
+		Head      template.HTML
+		PageTitle string
+		User      User
+		Metrics   metricsView
 	}{
-		Head:    h.headHtml,
-		User:    user,
-		Metrics: logsMetrics,
+		Head:      h.headHtml,
+		PageTitle: "Logs",
+		User:      user,
+		Metrics:   logsMetrics,
 	}
 	if err := h.tmpl.ExecuteTemplate(w, "logs.tmpl", data); err != nil {
 		w.WriteHeader(500)
@@ -611,10 +635,12 @@ func (h *WebUiHandler) handleTunnels(w http.ResponseWriter, r *http.Request, tok
 		}
 
 		templateData := struct {
+			PageTitle   string
 			User        User
 			Tunnels     map[string]Tunnel
 			TunnelViews []tunnelView
 		}{
+			PageTitle:   "Tunnels",
 			User:        user,
 			Tunnels:     tunnels,
 			TunnelViews: buildTunnelViews(tunnels, sessions),
@@ -747,7 +773,12 @@ func (h *WebUiHandler) handleEditTunnel(w http.ResponseWriter, r *http.Request, 
 		verificationRecordName = domainVerificationRecordName(domain)
 	}
 
+	pageTitle := "Create Tunnel"
+	if edit {
+		pageTitle = "Edit Tunnel"
+	}
 	templateData := struct {
+		PageTitle              string
 		Domain                 string
 		UserId                 string
 		User                   User
@@ -758,6 +789,7 @@ func (h *WebUiHandler) handleEditTunnel(w http.ResponseWriter, r *http.Request, 
 		VerificationRecordName string
 		VerificationValue      string
 	}{
+		PageTitle:              pageTitle,
 		Domain:                 domain,
 		UserId:                 ownerId,
 		User:                   user,
@@ -828,11 +860,13 @@ func (h *WebUiHandler) handleUsers(w http.ResponseWriter, r *http.Request, token
 		}
 
 		templateData := struct {
-			User  User
-			Users map[string]User
+			PageTitle string
+			User      User
+			Users     map[string]User
 		}{
-			User:  user,
-			Users: users,
+			PageTitle: "Users",
+			User:      user,
+			Users:     users,
 		}
 
 		err := h.tmpl.ExecuteTemplate(w, "users.tmpl", templateData)
@@ -869,6 +903,7 @@ func (h *WebUiHandler) confirmDeleteUser(w http.ResponseWriter, r *http.Request)
 
 	data := &ConfirmData{
 		Head:       h.headHtml,
+		PageTitle:  "Confirm Delete User",
 		Message:    fmt.Sprintf("Are you sure you want to delete user %s?", username),
 		ConfirmUrl: fmt.Sprintf("/delete-user?username=%s", username),
 		CancelUrl:  "/users",
@@ -909,6 +944,7 @@ func (h *WebUiHandler) confirmDeleteToken(w http.ResponseWriter, r *http.Request
 
 	data := &ConfirmData{
 		Head:       h.headHtml,
+		PageTitle:  "Confirm Delete Token",
 		Message:    fmt.Sprintf("Are you sure you want to delete token %s?", token),
 		ConfirmUrl: fmt.Sprintf("/delete-token?token=%s", token),
 		CancelUrl:  "/tokens",
@@ -943,6 +979,7 @@ func (h *WebUiHandler) confirmDeleteClient(w http.ResponseWriter, r *http.Reques
 
 	data := &ConfirmData{
 		Head:       h.headHtml,
+		PageTitle:  "Confirm Delete Client",
 		Message:    fmt.Sprintf("Are you sure you want to delete client %s for user %s?", clientName, owner),
 		ConfirmUrl: fmt.Sprintf("/delete-client?owner=%s&client-name=%s", owner, clientName),
 		CancelUrl:  "/clients",

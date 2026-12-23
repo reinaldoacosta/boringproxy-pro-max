@@ -600,11 +600,13 @@ func TestLogsTemplateRendersLightTheme(t *testing.T) {
 	handler := NewWebUiHandler(nil, nil, nil, nil)
 	var buf bytes.Buffer
 	data := struct {
-		Head    template.HTML
-		User    User
-		Metrics metricsView
+		Head      template.HTML
+		PageTitle string
+		User      User
+		Metrics   metricsView
 	}{
-		User: User{IsAdmin: true},
+		PageTitle: "Logs",
+		User:      User{IsAdmin: true},
 		Metrics: metricsView{
 			Sessions:      2,
 			ActiveStreams: 1,
@@ -631,6 +633,8 @@ func TestLogsTemplateRendersLightTheme(t *testing.T) {
 		`source.onmessage = handleEvent`,
 		`data-nav="logs"`,
 		`href="/logs"`,
+		"<title>Logs | Boringproxy Pro Max</title>",
+		`href="/favicon.ico"`,
 		`id="metrics"`,
 		"Active Sessions",
 		"Prometheus output",
@@ -651,19 +655,24 @@ func TestLogsTemplateRendersLightTheme(t *testing.T) {
 	buf.Reset()
 	dash := struct {
 		Head        template.HTML
+		PageTitle   string
 		User        User
 		TunnelViews []tunnelView
 		ClientViews []clientView
 		Activity    []activityView
 		Stats       dashboardStats
 	}{
-		User: User{IsAdmin: true},
+		PageTitle: "Dashboard",
+		User:      User{IsAdmin: true},
 	}
 	if err := handler.tmpl.ExecuteTemplate(&buf, "dashboard.tmpl", dash); err != nil {
 		t.Fatalf("execute dashboard.tmpl: %v", err)
 	}
 	if !strings.Contains(buf.String(), "color-scheme: light") {
 		t.Error("dashboard template is not using the light theme")
+	}
+	if !strings.Contains(buf.String(), "<title>Dashboard | Boringproxy Pro Max</title>") {
+		t.Error("dashboard template has an unexpected title")
 	}
 }
 
@@ -682,12 +691,32 @@ func TestBrandIconAssetServed(t *testing.T) {
 		t.Fatal("icon.webp response body is empty")
 	}
 
+	favReq := httptest.NewRequest("GET", "/favicon.ico", nil)
+	favRR := httptest.NewRecorder()
+	handler.handleWebUiRequest(favRR, favReq)
+	if favRR.Code != http.StatusOK {
+		t.Fatalf("GET /favicon.ico status = %d", favRR.Code)
+	}
+	if ct := favRR.Header().Get("Content-Type"); ct != "image/x-icon" {
+		t.Fatalf("favicon Content-Type = %q, want image/x-icon", ct)
+	}
+	if favRR.Body.Len() == 0 {
+		t.Fatal("favicon.ico response body is empty")
+	}
+
 	var buf bytes.Buffer
 	if err := handler.tmpl.ExecuteTemplate(&buf, "login.tmpl", LoginData{}); err != nil {
 		t.Fatalf("execute login.tmpl: %v", err)
 	}
-	if !strings.Contains(buf.String(), `src="/icon.webp"`) {
+	loginHTML := buf.String()
+	if !strings.Contains(loginHTML, `src="/icon.webp"`) {
 		t.Fatal("login page does not use /icon.webp brand icon")
+	}
+	if !strings.Contains(loginHTML, "<title>Login | Boringproxy Pro Max</title>") {
+		t.Fatal("login page does not use the expected title")
+	}
+	if !strings.Contains(loginHTML, `href="/favicon.ico"`) {
+		t.Fatal("login page does not use /favicon.ico")
 	}
 }
 

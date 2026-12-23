@@ -332,6 +332,7 @@ func (h *WebUiHandler) handleDashboard(w http.ResponseWriter, r *http.Request, t
 
 	data := struct {
 		Head        template.HTML
+		PageTitle   string
 		User        User
 		TunnelViews []tunnelView
 		ClientViews []clientView
@@ -339,6 +340,7 @@ func (h *WebUiHandler) handleDashboard(w http.ResponseWriter, r *http.Request, t
 		Stats       dashboardStats
 	}{
 		Head:        h.headHtml,
+		PageTitle:   "Dashboard",
 		User:        user,
 		TunnelViews: tunnelViews,
 		ClientViews: clientViews,
