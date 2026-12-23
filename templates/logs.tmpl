@@ -15,6 +15,10 @@
         <p class="card-subtitle" id="logs-status">Press Live to start streaming events</p>
       </div>
     </div>
+    <button type="button" class="button live-button" id="logs-live" aria-pressed="false">
+      <span class="live-dot"></span>
+      <span>Live</span>
+    </button>
     <div class="live-controls">
       <span class="logs-legend">↑ client → app · ↓ app → client</span>
       <select id="log-filter" class="log-filter" aria-label="Filter log type">
@@ -24,10 +28,6 @@
         <option value="stream">Streams</option>
       </select>
       <button type="button" class="button button-muted" id="logs-clear">Clear</button>
-      <button type="button" class="button live-button" id="logs-live" aria-pressed="false">
-        <span class="live-dot"></span>
-        <span>Live</span>
-      </button>
     </div>
   </div>
   <div class="card-body card-body--flush">
@@ -48,8 +48,9 @@
         <tbody id="logs-body"></tbody>
       </table>
       <div class="logs-empty" id="logs-empty">
-        <strong>No events yet</strong>
-        Click the Live button to start streaming real-time traffic from all applications.
+        <div class="logs-empty-icon">{{ template "icon_logs" }}</div>
+        <strong>Start live logs</strong>
+        <p>Click Live to start streaming real-time traffic from all applications.</p>
       </div>
     </div>
   </div>

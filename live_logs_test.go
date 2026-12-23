@@ -15,11 +15,12 @@ import (
 	"net/url"
 	"os"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
 
-func TestLiveLogHubRecentAndSubscribe(t *testing.T) {
+func TestLiveLogHubSubscribeLiveOnly(t *testing.T) {
 	hub := NewLiveLogHub()
 	longPath := strings.Repeat("a", liveLogMaxPathLen+20)
 	for i := 1; i <= 5; i++ {
@@ -39,17 +40,13 @@ func TestLiveLogHubRecentAndSubscribe(t *testing.T) {
 		}
 	}
 
-	recent := hub.Recent(3)
-	if len(recent) != 3 {
-		t.Fatalf("Recent(3) returned %d events", len(recent))
-	}
-	if recent[0].ID != 3 || recent[1].ID != 4 || recent[2].ID != 5 {
-		t.Fatalf("Recent(3) IDs = %d,%d,%d, want 3,4,5", recent[0].ID, recent[1].ID, recent[2].ID)
-	}
-
-	snapshot, ch, cancel := hub.SubscribeRecent(2, 4)
-	if len(snapshot) != 2 || snapshot[0].ID != 4 || snapshot[1].ID != 5 {
-		t.Fatalf("SubscribeRecent snapshot = %+v", snapshot)
+	// The hub keeps no history: a subscriber only sees events published after
+	// it subscribed.
+	ch, cancel := hub.Subscribe(4)
+	select {
+	case got := <-ch:
+		t.Fatalf("subscriber received historical event: %+v", got)
+	default:
 	}
 	added := hub.Add(TrafficLogEvent{Kind: logKindWS, Domain: "live.example.com"})
 	select {
@@ -68,8 +65,17 @@ func TestLiveLogHubRecentAndSubscribe(t *testing.T) {
 	default:
 	}
 
+	// A subscriber that connects later must not receive older events either.
+	ch2, cancel2 := hub.Subscribe(4)
+	defer cancel2()
+	select {
+	case got := <-ch2:
+		t.Fatalf("new subscriber received historical event: %+v", got)
+	default:
+	}
+
 	// A slow subscriber must never block publishing.
-	_, slowCh, slowCancel := hub.SubscribeRecent(0, 1)
+	slowCh, slowCancel := hub.Subscribe(1)
 	defer slowCancel()
 	done := make(chan struct{})
 	go func() {
@@ -202,23 +208,59 @@ func TestWSFrameParser(t *testing.T) {
 	}
 }
 
-func waitForLogEvent(t *testing.T, hub *LiveLogHub, desc string, match func(TrafficLogEvent) bool) TrafficLogEvent {
+type logEventCollector struct {
+	mu     sync.Mutex
+	events []TrafficLogEvent
+}
+
+func newLogEventCollector(t *testing.T, hub *LiveLogHub) *logEventCollector {
+	t.Helper()
+	ch, cancel := hub.Subscribe(1024)
+	c := &logEventCollector{}
+	done := make(chan struct{})
+	t.Cleanup(func() {
+		cancel()
+		close(done)
+	})
+	go func() {
+		for {
+			select {
+			case ev := <-ch:
+				c.mu.Lock()
+				c.events = append(c.events, ev)
+				c.mu.Unlock()
+			case <-done:
+				return
+			}
+		}
+	}()
+	return c
+}
+
+func (c *logEventCollector) snapshot() []TrafficLogEvent {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return append([]TrafficLogEvent(nil), c.events...)
+}
+
+func waitForLogEvent(t *testing.T, c *logEventCollector, desc string, match func(TrafficLogEvent) bool) TrafficLogEvent {
 	t.Helper()
 	deadline := time.Now().Add(4 * time.Second)
 	for time.Now().Before(deadline) {
-		for _, ev := range hub.Recent(300) {
+		for _, ev := range c.snapshot() {
 			if match(ev) {
 				return ev
 			}
 		}
 		time.Sleep(10 * time.Millisecond)
 	}
-	t.Fatalf("timed out waiting for log event: %s (recent=%+v)", desc, hub.Recent(10))
+	t.Fatalf("timed out waiting for log event: %s (collected=%+v)", desc, c.snapshot())
 	return TrafficLogEvent{}
 }
 
 func TestLiveTrafficLogsHTTPWebSocketRaw(t *testing.T) {
 	stack := newTestStack(t)
+	events := newLogEventCollector(t, stack.server.logs)
 
 	backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
@@ -308,7 +350,7 @@ func TestLiveTrafficLogsHTTPWebSocketRaw(t *testing.T) {
 	if resp.StatusCode != http.StatusCreated || string(body) != "hello-log" {
 		t.Fatalf("unexpected HTTP response: %d %q", resp.StatusCode, string(body))
 	}
-	httpEv := waitForLogEvent(t, stack.server.logs, "HTTP request", func(ev TrafficLogEvent) bool {
+	httpEv := waitForLogEvent(t, events, "HTTP request", func(ev TrafficLogEvent) bool {
 		return ev.Kind == logKindHTTP && ev.Domain == httpTunnel.Domain && ev.Path == "/hello?x=1"
 	})
 	if httpEv.Event != "complete" || httpEv.Method != "GET" || httpEv.Status != http.StatusCreated {
@@ -363,26 +405,26 @@ func TestLiveTrafficLogsHTTPWebSocketRaw(t *testing.T) {
 		t.Fatal("websocket echo bytes differ from sent frame")
 	}
 
-	openEv := waitForLogEvent(t, stack.server.logs, "WS open", func(ev TrafficLogEvent) bool {
+	openEv := waitForLogEvent(t, events, "WS open", func(ev TrafficLogEvent) bool {
 		return ev.Kind == logKindWS && ev.Event == "open" && ev.Path == "/ws"
 	})
 	if openEv.Status != http.StatusSwitchingProtocols || openEv.Domain != httpTunnel.Domain {
 		t.Fatalf("unexpected WS open event: %+v", openEv)
 	}
-	inEv := waitForLogEvent(t, stack.server.logs, "WS inbound message", func(ev TrafficLogEvent) bool {
+	inEv := waitForLogEvent(t, events, "WS inbound message", func(ev TrafficLogEvent) bool {
 		return ev.Kind == logKindWS && ev.Event == "message" && ev.Direction == "in"
 	})
 	if inEv.BytesIn != int64(len("hello ws")) || inEv.Message != "text: hello ws" {
 		t.Fatalf("unexpected WS inbound event: %+v", inEv)
 	}
-	outEv := waitForLogEvent(t, stack.server.logs, "WS outbound message", func(ev TrafficLogEvent) bool {
+	outEv := waitForLogEvent(t, events, "WS outbound message", func(ev TrafficLogEvent) bool {
 		return ev.Kind == logKindWS && ev.Event == "message" && ev.Direction == "out"
 	})
 	if outEv.BytesOut != int64(len("hello ws")) || outEv.Message != "text: hello ws" {
 		t.Fatalf("unexpected WS outbound event: %+v", outEv)
 	}
 	_ = wsConn.Close()
-	closeEv := waitForLogEvent(t, stack.server.logs, "WS close", func(ev TrafficLogEvent) bool {
+	closeEv := waitForLogEvent(t, events, "WS close", func(ev TrafficLogEvent) bool {
 		return ev.Kind == logKindWS && ev.Event == "close"
 	})
 	if closeEv.Status != http.StatusSwitchingProtocols || closeEv.BytesIn < int64(len(frame)) || closeEv.BytesOut < int64(len(frame)) {
@@ -405,13 +447,13 @@ func TestLiveTrafficLogsHTTPWebSocketRaw(t *testing.T) {
 	}
 	_ = clientConn.Close()
 
-	rawOpen := waitForLogEvent(t, stack.server.logs, "raw stream open", func(ev TrafficLogEvent) bool {
+	rawOpen := waitForLogEvent(t, events, "raw stream open", func(ev TrafficLogEvent) bool {
 		return ev.Kind == logKindStream && ev.Domain == rawTunnel.Domain && ev.Event == "open"
 	})
 	if rawOpen.Target != fmt.Sprintf("127.0.0.1:%d", echoPort) {
 		t.Fatalf("raw open target = %q", rawOpen.Target)
 	}
-	rawClose := waitForLogEvent(t, stack.server.logs, "raw stream close", func(ev TrafficLogEvent) bool {
+	rawClose := waitForLogEvent(t, events, "raw stream close", func(ev TrafficLogEvent) bool {
 		return ev.Kind == logKindStream && ev.Domain == rawTunnel.Domain && ev.Event == "close"
 	})
 	if rawClose.BytesIn < int64(len("hello raw")) || rawClose.BytesOut < int64(len("hello raw")) {
@@ -501,11 +543,12 @@ func TestLiveLogsStreamEndpoint(t *testing.T) {
 	checkStatus(regularToken, http.StatusForbidden)
 	checkStatus(clientToken, http.StatusForbidden)
 
-	seeded := hub.Add(TrafficLogEvent{
+	// An event published before the client connects must not be replayed.
+	previous := hub.Add(TrafficLogEvent{
 		Kind:     logKindHTTP,
-		Domain:   "seeded.example.com",
+		Domain:   "previous.example.com",
 		Method:   "GET",
-		Path:     "/seed",
+		Path:     "/previous",
 		Status:   http.StatusOK,
 		BytesOut: 42,
 	})
@@ -530,14 +573,6 @@ func TestLiveLogsStreamEndpoint(t *testing.T) {
 	}
 
 	scanner := bufio.NewScanner(resp.Body)
-	rawSeed := readSSEData(t, scanner, 3*time.Second)
-	var seedEv TrafficLogEvent
-	if err := json.Unmarshal([]byte(rawSeed), &seedEv); err != nil {
-		t.Fatalf("unmarshal seeded event: %v (%s)", err, rawSeed)
-	}
-	if seedEv.ID != seeded.ID || seedEv.Domain != "seeded.example.com" || seedEv.BytesOut != 42 {
-		t.Fatalf("unexpected seeded SSE event: %+v", seedEv)
-	}
 
 	live := hub.Add(TrafficLogEvent{
 		Kind:      logKindWS,
@@ -553,7 +588,10 @@ func TestLiveLogsStreamEndpoint(t *testing.T) {
 		t.Fatalf("unmarshal live event: %v (%s)", err, rawLive)
 	}
 	if liveEv.ID != live.ID || liveEv.Kind != logKindWS || liveEv.Message != "text: hi" {
-		t.Fatalf("unexpected live SSE event: %+v", liveEv)
+		t.Fatalf("unexpected live SSE event (historical replay?): %+v (previous ID %d)", liveEv, previous.ID)
+	}
+	if liveEv.Domain == "previous.example.com" {
+		t.Fatal("SSE stream replayed a historical event")
 	}
 	cancel()
 }

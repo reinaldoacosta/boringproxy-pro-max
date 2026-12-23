@@ -21,9 +21,7 @@ const (
 	logKindStream = "stream"
 	logKindTLS    = "tls"
 
-	liveLogRingSize         = 1000
 	liveLogSubscriberBuffer = 512
-	liveLogRecentOnConnect  = 100
 	liveLogMaxPathLen       = 2048
 	liveLogMaxMessageLen    = 2048
 	maxWSMessagePreview     = 512
@@ -54,20 +52,19 @@ type TrafficLogEvent struct {
 	Message    string    `json:"message,omitempty"`
 }
 
-// LiveLogHub is an in-memory ring buffer and pub/sub fan-out for traffic
-// events. Publishing never blocks the data path: slow subscribers simply drop
-// events when their buffer is full.
+// LiveLogHub fans out live traffic events to current subscribers. It keeps no
+// history: events are never stored or replayed to later connections. Publishing
+// never blocks the data path; slow subscribers simply drop events when their
+// buffer is full.
 type LiveLogHub struct {
 	mu     sync.Mutex
-	events []TrafficLogEvent
 	subs   map[chan TrafficLogEvent]struct{}
 	nextID atomic.Uint64
 }
 
 func NewLiveLogHub() *LiveLogHub {
 	return &LiveLogHub{
-		events: make([]TrafficLogEvent, 0, liveLogRingSize),
-		subs:   make(map[chan TrafficLogEvent]struct{}),
+		subs: make(map[chan TrafficLogEvent]struct{}),
 	}
 }
 
@@ -86,12 +83,6 @@ func (h *LiveLogHub) Add(ev TrafficLogEvent) TrafficLogEvent {
 	ev.Message = truncateString(ev.Message, liveLogMaxMessageLen)
 
 	h.mu.Lock()
-	h.events = append(h.events, ev)
-	if len(h.events) > liveLogRingSize {
-		trimmed := make([]TrafficLogEvent, liveLogRingSize)
-		copy(trimmed, h.events[len(h.events)-liveLogRingSize:])
-		h.events = trimmed
-	}
 	for ch := range h.subs {
 		select {
 		case ch <- ev:
@@ -102,35 +93,13 @@ func (h *LiveLogHub) Add(ev TrafficLogEvent) TrafficLogEvent {
 	return ev
 }
 
-func (h *LiveLogHub) Recent(limit int) []TrafficLogEvent {
-	if h == nil {
-		return nil
-	}
-	h.mu.Lock()
-	defer h.mu.Unlock()
-	return copyRecentEvents(h.events, limit)
-}
-
-func copyRecentEvents(events []TrafficLogEvent, limit int) []TrafficLogEvent {
-	if len(events) == 0 {
-		return nil
-	}
-	if limit <= 0 || limit > len(events) {
-		limit = len(events)
-	}
-	out := make([]TrafficLogEvent, limit)
-	copy(out, events[len(events)-limit:])
-	return out
-}
-
-// SubscribeRecent atomically takes a snapshot of recent events and registers a
-// live subscriber, so no events between the snapshot and subscription are
-// missed.
-func (h *LiveLogHub) SubscribeRecent(limit, buffer int) (recent []TrafficLogEvent, ch <-chan TrafficLogEvent, cancel func()) {
+// Subscribe registers a live subscriber. Only events published after Subscribe
+// returns are delivered; there is no history or replay.
+func (h *LiveLogHub) Subscribe(buffer int) (<-chan TrafficLogEvent, func()) {
 	if h == nil {
 		closed := make(chan TrafficLogEvent)
 		close(closed)
-		return nil, closed, func() {}
+		return closed, func() {}
 	}
 	if buffer <= 0 {
 		buffer = liveLogSubscriberBuffer
@@ -138,19 +107,18 @@ func (h *LiveLogHub) SubscribeRecent(limit, buffer int) (recent []TrafficLogEven
 	c := make(chan TrafficLogEvent, buffer)
 
 	h.mu.Lock()
-	recent = copyRecentEvents(h.events, limit)
 	h.subs[c] = struct{}{}
 	h.mu.Unlock()
 
 	var once sync.Once
-	cancel = func() {
+	cancel := func() {
 		once.Do(func() {
 			h.mu.Lock()
 			delete(h.subs, c)
 			h.mu.Unlock()
 		})
 	}
-	return recent, c, cancel
+	return c, cancel
 }
 
 func truncateString(s string, max int) string {

@@ -91,7 +91,7 @@ func (a *Api) handleLogsStream(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	recent, ch, cancel := a.logs.SubscribeRecent(liveLogRecentOnConnect, liveLogSubscriberBuffer)
+	ch, cancel := a.logs.Subscribe(liveLogSubscriberBuffer)
 	defer cancel()
 
 	w.Header().Set("Content-Type", "text/event-stream")
@@ -116,19 +116,16 @@ func (a *Api) handleLogsStream(w http.ResponseWriter, r *http.Request) {
 		return rc.Flush() == nil
 	}
 
-	for _, ev := range recent {
-		if !send(ev) {
-			return
-		}
-	}
-
 	heartbeat := time.NewTicker(15 * time.Second)
 	defer heartbeat.Stop()
 	for {
 		select {
 		case <-r.Context().Done():
 			return
-		case ev := <-ch:
+		case ev, ok := <-ch:
+			if !ok {
+				return
+			}
 			if !send(ev) {
 				return
 			}
