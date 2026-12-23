@@ -276,7 +276,7 @@
           setStatus("Connection lost — reconnecting…");
         }
       };
-      source.onmessage = function (event) {
+      function handleEvent(event) {
         var data;
         try {
           data = JSON.parse(event.data);
@@ -284,7 +284,9 @@
           return;
         }
         addEvent(data);
-      };
+      }
+      source.addEventListener("log", handleEvent);
+      source.onmessage = handleEvent;
     }
 
     function disconnect() {
