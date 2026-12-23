@@ -5,6 +5,7 @@ import (
 	"html/template"
 	"io"
 	"net/http"
+	"runtime"
 	"sort"
 	"strings"
 	"time"
@@ -51,6 +52,64 @@ type dashboardStats struct {
 	Clients int
 	Tokens  int
 	Users   int
+}
+
+type metricsView struct {
+	Sessions      int
+	SessionsTotal uint64
+	ActiveStreams int64
+	StreamsTotal  uint64
+	HTTPRequests  uint64
+	Reconnects    uint64
+	BytesUp       string
+	BytesDown     string
+	Errors        uint64
+	Goroutines    int
+	Memory        string
+	Raw           string
+}
+
+func formatMetricBytes(n uint64) string {
+	if n < 1024 {
+		return fmt.Sprintf("%d B", n)
+	}
+	units := []string{"KB", "MB", "GB", "TB", "PB"}
+	value := float64(n)
+	i := -1
+	for value >= 1024 && i < len(units)-1 {
+		value /= 1024
+		i++
+	}
+	if value >= 10 {
+		return fmt.Sprintf("%.0f %s", value, units[i])
+	}
+	return fmt.Sprintf("%.1f %s", value, units[i])
+}
+
+func buildMetricsView(m *Metrics, sessions *SessionRegistry) metricsView {
+	var v metricsView
+	if sessions != nil {
+		v.Sessions = sessions.Count()
+	}
+	v.Goroutines = runtime.NumGoroutine()
+	if m == nil {
+		return v
+	}
+	v.SessionsTotal = m.ClientSessionsTotal.Load()
+	v.ActiveStreams = m.StreamsActive.Load()
+	v.StreamsTotal = m.StreamsTotal.Load()
+	v.HTTPRequests = m.HTTPRequests.Load()
+	v.Reconnects = m.Reconnects.Load()
+	v.BytesUp = formatMetricBytes(m.BytesUp.Load())
+	v.BytesDown = formatMetricBytes(m.BytesDown.Load())
+	v.Errors = m.HTTPProxyErrors.Load() + m.StreamOpenErrors.Load() + m.TLSHandshakeErrors.Load() + m.BackendDialErrors.Load()
+	var mem runtime.MemStats
+	runtime.ReadMemStats(&mem)
+	v.Memory = formatMetricBytes(mem.Alloc)
+	var b strings.Builder
+	m.WritePrometheus(&b, sessions)
+	v.Raw = b.String()
+	return v
 }
 
 func versionString() string {

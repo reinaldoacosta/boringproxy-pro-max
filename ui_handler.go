@@ -16,7 +16,7 @@ import (
 	"time"
 )
 
-//go:embed logo.png templates
+//go:embed logo.png templates icon.webp
 var fs embed.FS
 
 type WebUiHandler struct {
@@ -80,10 +80,20 @@ func (h *WebUiHandler) handleWebUiRequest(w http.ResponseWriter, r *http.Request
 
 	var err error
 
-	// Login must be reachable before authentication (it exchanges a login code
-	// or token POSTed from the login form for a session cookie).
+	// Login and branding assets must be reachable before authentication.
 	if r.URL.Path == "/login" {
 		h.handleLogin(w, r)
+		return
+	}
+	if r.URL.Path == "/icon.webp" {
+		icon, err := fs.ReadFile("icon.webp")
+		if err != nil {
+			http.NotFound(w, r)
+			return
+		}
+		w.Header().Set("Content-Type", "image/webp")
+		w.Header().Set("Cache-Control", "public, max-age=86400")
+		_, _ = w.Write(icon)
 		return
 	}
 
@@ -569,12 +579,18 @@ func (h *WebUiHandler) handleLogs(w http.ResponseWriter, r *http.Request, tokenD
 		h.alertDialog(w, r, "Admin access required", "/")
 		return
 	}
+	var logsMetrics metricsView
+	if h.api != nil {
+		logsMetrics = buildMetricsView(h.api.metrics, h.api.sessions)
+	}
 	data := struct {
-		Head template.HTML
-		User User
+		Head    template.HTML
+		User    User
+		Metrics metricsView
 	}{
-		Head: h.headHtml,
-		User: user,
+		Head:    h.headHtml,
+		User:    user,
+		Metrics: logsMetrics,
 	}
 	if err := h.tmpl.ExecuteTemplate(w, "logs.tmpl", data); err != nil {
 		w.WriteHeader(500)

@@ -50,10 +50,6 @@
           {{ end }}
           <div class="nav-divider"></div>
           {{ if .User.IsAdmin }}
-          <a class="nav-item" href="/api/metrics" target="_blank" rel="noopener">
-            {{ template "icon_logs" }}
-            <span>Metrics</span>
-          </a>
           <a class="nav-item" data-nav="logs" href="/logs">
             {{ template "icon_logs" }}
             <span>Logs</span>

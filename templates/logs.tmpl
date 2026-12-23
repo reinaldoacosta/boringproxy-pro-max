@@ -56,6 +56,62 @@
   </div>
 </div>
 
+<div class="card metrics-card" id="metrics">
+  <div class="card-header">
+    <div class="card-heading">
+      <div class="card-icon">{{ template "icon_logs" }}</div>
+      <div>
+        <h2 class="card-title">Metrics</h2>
+        <p class="card-subtitle">Server and tunnel counters from the running process</p>
+      </div>
+    </div>
+    <a class="button button-muted" href="/api/metrics" target="_blank" rel="noopener">Open raw metrics</a>
+  </div>
+  <div class="card-body">
+    <div class="metrics-grid">
+      <div class="metric-tile">
+        <div class="metric-label">Active Sessions</div>
+        <div class="metric-value">{{ .Metrics.Sessions }}</div>
+        <div class="metric-sub">{{ .Metrics.SessionsTotal }} total</div>
+      </div>
+      <div class="metric-tile">
+        <div class="metric-label">Active Streams</div>
+        <div class="metric-value">{{ .Metrics.ActiveStreams }}</div>
+        <div class="metric-sub">{{ .Metrics.StreamsTotal }} total</div>
+      </div>
+      <div class="metric-tile">
+        <div class="metric-label">HTTP Requests</div>
+        <div class="metric-value">{{ .Metrics.HTTPRequests }}</div>
+        <div class="metric-sub">{{ .Metrics.Reconnects }} reconnects</div>
+      </div>
+      <div class="metric-tile">
+        <div class="metric-label">Errors</div>
+        <div class="metric-value">{{ .Metrics.Errors }}</div>
+        <div class="metric-sub">proxy / stream / TLS / dial</div>
+      </div>
+      <div class="metric-tile">
+        <div class="metric-label">Data Sent</div>
+        <div class="metric-value">{{ .Metrics.BytesUp }}</div>
+        <div class="metric-sub">client → app</div>
+      </div>
+      <div class="metric-tile">
+        <div class="metric-label">Data Received</div>
+        <div class="metric-value">{{ .Metrics.BytesDown }}</div>
+        <div class="metric-sub">app → client</div>
+      </div>
+      <div class="metric-tile">
+        <div class="metric-label">Memory Alloc</div>
+        <div class="metric-value">{{ .Metrics.Memory }}</div>
+        <div class="metric-sub">{{ .Metrics.Goroutines }} goroutines</div>
+      </div>
+    </div>
+    <details class="metrics-raw">
+      <summary>Prometheus output</summary>
+      <pre>{{ .Metrics.Raw }}</pre>
+    </details>
+  </div>
+</div>
+
 <script>
   (function () {
     var liveBtn = document.getElementById("logs-live");

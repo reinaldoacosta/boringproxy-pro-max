@@ -600,10 +600,21 @@ func TestLogsTemplateRendersLightTheme(t *testing.T) {
 	handler := NewWebUiHandler(nil, nil, nil, nil)
 	var buf bytes.Buffer
 	data := struct {
-		Head template.HTML
-		User User
+		Head    template.HTML
+		User    User
+		Metrics metricsView
 	}{
 		User: User{IsAdmin: true},
+		Metrics: metricsView{
+			Sessions:      2,
+			ActiveStreams: 1,
+			HTTPRequests:  7,
+			BytesUp:       "2.0 KB",
+			BytesDown:     "4.0 KB",
+			Memory:        "12 MB",
+			Goroutines:    42,
+			Raw:           "boringproxy_http_requests_total 7\n",
+		},
 	}
 	if err := handler.tmpl.ExecuteTemplate(&buf, "logs.tmpl", data); err != nil {
 		t.Fatalf("execute logs.tmpl: %v", err)
@@ -620,6 +631,10 @@ func TestLogsTemplateRendersLightTheme(t *testing.T) {
 		`source.onmessage = handleEvent`,
 		`data-nav="logs"`,
 		`href="/logs"`,
+		`id="metrics"`,
+		"Active Sessions",
+		"Prometheus output",
+		"boringproxy_http_requests_total 7",
 		"--bg: #f4f6fb",
 		"color-scheme: light",
 		"log-filter",
@@ -649,5 +664,55 @@ func TestLogsTemplateRendersLightTheme(t *testing.T) {
 	}
 	if !strings.Contains(buf.String(), "color-scheme: light") {
 		t.Error("dashboard template is not using the light theme")
+	}
+}
+
+func TestBrandIconAssetServed(t *testing.T) {
+	handler := NewWebUiHandler(nil, nil, nil, nil)
+	req := httptest.NewRequest("GET", "/icon.webp", nil)
+	rr := httptest.NewRecorder()
+	handler.handleWebUiRequest(rr, req)
+	if rr.Code != http.StatusOK {
+		t.Fatalf("GET /icon.webp status = %d", rr.Code)
+	}
+	if ct := rr.Header().Get("Content-Type"); ct != "image/webp" {
+		t.Fatalf("Content-Type = %q, want image/webp", ct)
+	}
+	if rr.Body.Len() == 0 {
+		t.Fatal("icon.webp response body is empty")
+	}
+
+	var buf bytes.Buffer
+	if err := handler.tmpl.ExecuteTemplate(&buf, "login.tmpl", LoginData{}); err != nil {
+		t.Fatalf("execute login.tmpl: %v", err)
+	}
+	if !strings.Contains(buf.String(), `src="/icon.webp"`) {
+		t.Fatal("login page does not use /icon.webp brand icon")
+	}
+}
+
+func TestBuildMetricsView(t *testing.T) {
+	m := newMetrics()
+	m.HTTPRequests.Add(7)
+	m.HTTPProxyErrors.Add(2)
+	m.BackendDialErrors.Add(1)
+	m.StreamsActive.Store(3)
+	m.StreamsTotal.Add(9)
+	m.ClientSessionsTotal.Add(4)
+	m.BytesUp.Add(2048)
+	m.BytesDown.Add(1024 * 1024)
+	sessions := NewSessionRegistry(m)
+	v := buildMetricsView(m, sessions)
+	if v.Sessions != 0 || v.SessionsTotal != 4 || v.ActiveStreams != 3 || v.StreamsTotal != 9 {
+		t.Fatalf("unexpected session/stream metrics: %+v", v)
+	}
+	if v.HTTPRequests != 7 || v.Errors != 3 {
+		t.Fatalf("unexpected request/error metrics: %+v", v)
+	}
+	if v.BytesUp != "2.0 KB" || v.BytesDown != "1.0 MB" {
+		t.Fatalf("unexpected byte formatting: up=%q down=%q", v.BytesUp, v.BytesDown)
+	}
+	if !strings.Contains(v.Raw, "boringproxy_http_requests_total 7") {
+		t.Fatalf("raw metrics missing request counter: %q", v.Raw)
 	}
 }
