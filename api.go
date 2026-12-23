@@ -14,14 +14,15 @@ import (
 )
 
 type Api struct {
-	config   *Config
-	db       *Database
-	auth     *Auth
-	tunMan   *TunnelManager
-	sessions *SessionRegistry
-	metrics  *Metrics
-	logs     *LiveLogHub
-	mux      *http.ServeMux
+	config    *Config
+	db        *Database
+	auth      *Auth
+	tunMan    *TunnelManager
+	sessions  *SessionRegistry
+	metrics   *Metrics
+	logs      *LiveLogHub
+	admission *AdmissionController
+	mux       *http.ServeMux
 }
 
 func NewApi(config *Config, db *Database, auth *Auth, tunMan *TunnelManager, sessions *SessionRegistry, metrics *Metrics) *Api {
@@ -47,6 +48,10 @@ func NewApi(config *Config, db *Database, auth *Auth, tunMan *TunnelManager, ses
 	mux.Handle("/clients/", http.StripPrefix("/clients", http.HandlerFunc(api.handleClients)))
 
 	return api
+}
+
+func (a *Api) SetAdmission(admission *AdmissionController) {
+	a.admission = admission
 }
 
 func (a *Api) authorizeLogsViewer(w http.ResponseWriter, r *http.Request) bool {
@@ -90,6 +95,16 @@ func (a *Api) handleLogsStream(w http.ResponseWriter, r *http.Request) {
 		io.WriteString(w, "Live logs are not available")
 		return
 	}
+	if !a.admission.AcquireSSE() {
+		if a.metrics != nil {
+			a.metrics.SSELimitRejections.Add(1)
+		}
+		w.Header().Set("Retry-After", "5")
+		w.WriteHeader(http.StatusTooManyRequests)
+		io.WriteString(w, "Too many live log subscribers")
+		return
+	}
+	defer a.admission.ReleaseSSE()
 
 	ch, cancel := a.logs.Subscribe(liveLogSubscriberBuffer)
 	defer cancel()

@@ -541,27 +541,44 @@ func (h *WebUiHandler) setLoginCookie(w http.ResponseWriter, token string) {
 }
 
 func (h *WebUiHandler) handleLogin(w http.ResponseWriter, r *http.Request) {
-
-	r.ParseForm()
+	ip := clientIPForLimit(r)
+	if basicAuthBlocked(ip) {
+		w.Header().Set("Retry-After", "60")
+		w.WriteHeader(http.StatusTooManyRequests)
+		_, _ = io.WriteString(w, "Too many failed login attempts")
+		return
+	}
 
 	if r.Method == "POST" {
 		if !isSameOriginRequest(r, h.db.GetAdminDomain()) {
 			w.WriteHeader(403)
-			w.Write([]byte("Cross-site request rejected"))
+			_, _ = io.WriteString(w, "Cross-site request rejected")
+			return
+		}
+		if err := parseFormLimited(w, r, maxLoginRequestBodyBytes); err != nil {
+			if isMaxBytesFormError(err) {
+				w.WriteHeader(http.StatusRequestEntityTooLarge)
+				_, _ = io.WriteString(w, "Request body too large")
+				return
+			}
+			w.WriteHeader(http.StatusBadRequest)
+			_, _ = io.WriteString(w, "Invalid form submission")
 			return
 		}
 
 		token := r.Form.Get("access_token")
 		if token == "" {
 			w.WriteHeader(400)
-			w.Write([]byte("Token required for login"))
+			_, _ = io.WriteString(w, "Token required for login")
 			return
 		}
 
 		if !h.auth.Authorized(token) {
+			recordBasicAuthFailure(ip)
 			h.sendLoginPage(w, r, 403)
 			return
 		}
+		clearBasicAuthFailures(ip)
 
 		h.setLoginCookie(w, token)
 		http.Redirect(w, r, "/", 303)
@@ -570,7 +587,18 @@ func (h *WebUiHandler) handleLogin(w http.ResponseWriter, r *http.Request) {
 
 	if r.Method != "GET" {
 		w.WriteHeader(405)
-		w.Write([]byte("Invalid method for login"))
+		_, _ = io.WriteString(w, "Invalid method for login")
+		return
+	}
+
+	if err := parseFormLimited(w, r, maxLoginRequestBodyBytes); err != nil {
+		if isMaxBytesFormError(err) {
+			w.WriteHeader(http.StatusRequestEntityTooLarge)
+			_, _ = io.WriteString(w, "Request body too large")
+			return
+		}
+		w.WriteHeader(http.StatusBadRequest)
+		_, _ = io.WriteString(w, "Invalid form submission")
 		return
 	}
 
@@ -582,9 +610,11 @@ func (h *WebUiHandler) handleLogin(w http.ResponseWriter, r *http.Request) {
 
 	token, ok := h.auth.ConsumeLoginCode(code)
 	if !ok {
+		recordBasicAuthFailure(ip)
 		h.sendLoginPage(w, r, 403)
 		return
 	}
+	clearBasicAuthFailures(ip)
 
 	h.setLoginCookie(w, token)
 	http.Redirect(w, r, "/", 303)
@@ -676,6 +706,12 @@ func (h *WebUiHandler) handleCreateTunnel(w http.ResponseWriter, r *http.Request
 
 	doneSignal := make(chan ReqResult, 1)
 	h.mutex.Lock()
+	if len(h.pendingRequests) >= maxPendingTunnelRequests {
+		h.mutex.Unlock()
+		w.WriteHeader(http.StatusServiceUnavailable)
+		h.alertDialog(w, r, "Server busy: too many pending tunnel requests", "/tunnels")
+		return
+	}
 	h.pendingRequests[pendingId] = doneSignal
 	h.mutex.Unlock()
 

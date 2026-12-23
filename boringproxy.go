@@ -14,7 +14,6 @@ import (
 	"net/http"
 	"os"
 	"strings"
-	"time"
 
 	"github.com/caddyserver/certmagic"
 	"github.com/mdp/qrterminal/v3"
@@ -144,29 +143,42 @@ func Listen() {
 	tunMan := NewTunnelManager(config, db, certConfig)
 
 	metrics := newMetrics()
+	admission := NewAdmissionController()
+	httpRateLimiter := newIPRateLimiter(perIPRequestRate, perIPRequestBurst, perIPRequestLockout)
+	connRateLimiter := newIPRateLimiter(perIPConnectionRate, perIPConnectionBurst, perIPConnectionLockout)
 	sessions := NewSessionRegistry(metrics)
 	sessions.SetActivityLog(db.Activity())
 	db.Activity().Add("Server started", "system")
 	api := NewApi(config, db, auth, tunMan, sessions, metrics)
+	api.SetAdmission(admission)
 
 	webUiHandler := NewWebUiHandler(config, db, api, auth)
 
 	httpListener := NewPassthroughListener()
+	httpTLSConfig := &tls.Config{
+		GetCertificate: certConfig.GetCertificate,
+		NextProtos:     []string{"h2", "http/1.1", "acme-tls/1"},
+		MinVersion:     tls.VersionTLS12,
+	}
 
 	p := &Server{
-		config:       config,
-		db:           db,
-		tunMan:       tunMan,
-		sessions:     sessions,
-		metrics:      metrics,
-		logs:         api.logs,
-		behindProxy:  *behindProxy,
-		certConfig:   certConfig,
-		auth:         auth,
-		api:          api,
-		webUi:        webUiHandler,
-		httpListener: httpListener,
-		autoCerts:    autoCerts,
+		config:          config,
+		db:              db,
+		tunMan:          tunMan,
+		sessions:        sessions,
+		metrics:         metrics,
+		logs:            api.logs,
+		behindProxy:     *behindProxy,
+		certConfig:      certConfig,
+		auth:            auth,
+		api:             api,
+		webUi:           webUiHandler,
+		httpListener:    httpListener,
+		autoCerts:       autoCerts,
+		admission:       admission,
+		httpRateLimiter: httpRateLimiter,
+		connRateLimiter: connRateLimiter,
+		httpTLSConfig:   httpTLSConfig,
 	}
 
 	mux := http.NewServeMux()
@@ -175,8 +187,9 @@ func Listen() {
 	quietSlog := slog.New(slog.NewTextHandler(io.Discard, nil))
 	http3Server := &http3.Server{
 		Handler:           mux,
-		ReadHeaderTimeout: 30 * time.Second,
-		IdleTimeout:       120 * time.Second,
+		MaxHeaderBytes:    maxHTTPHeaderBytes,
+		ReadHeaderTimeout: httpReadHeaderTimeout,
+		IdleTimeout:       httpIdleTimeout,
 		Logger:            quietSlog,
 	}
 
@@ -190,7 +203,19 @@ func Listen() {
 		NextProtos:     tunnelNextProtos,
 		MinVersion:     tls.VersionTLS13,
 	}
-	quicTransport, err := NewQUICTransport(fmt.Sprintf(":%d", *tunnelPort), tunnelTLSConfig, defaultQUICConfig())
+	quicProt := quicProtection{
+		admission:   admission,
+		connLimiter: connRateLimiter,
+		metrics:     metrics,
+	}
+	tunnelQUICConfig := defaultQUICConfig()
+	if shareHTTP3Listener {
+		// When HTTP/3 and connector sessions share one UDP listener, a single
+		// QUIC config applies to both. Keep the stream limit high enough for
+		// multiplexed tunnel traffic but far below the connector-only ceiling.
+		tunnelQUICConfig.MaxIncomingStreams = maxSharedQUICStreams
+	}
+	quicTransport, err := NewQUICTransport(fmt.Sprintf(":%d", *tunnelPort), tunnelTLSConfig, tunnelQUICConfig, quicProt)
 	if err != nil {
 		log.Fatal(formatListenError("udp", fmt.Sprintf(":%d", *tunnelPort), err))
 	}
@@ -204,7 +229,7 @@ func Listen() {
 			NextProtos:     []string{http3.NextProtoH3},
 			MinVersion:     tls.VersionTLS13,
 		}
-		if _, err := StartHTTP3Listener(context.Background(), fmt.Sprintf(":%d", *httpsPort), h3TLSConfig, defaultQUICConfig(), http3Server); err != nil {
+		if _, err := StartHTTP3Listener(context.Background(), fmt.Sprintf(":%d", *httpsPort), h3TLSConfig, publicHTTP3QUICConfig(), http3Server, quicProt); err != nil {
 			log.Printf("WARNING: %v", formatListenError("udp", fmt.Sprintf(":%d", *httpsPort), err))
 		} else {
 			http3Enabled = true
@@ -218,25 +243,12 @@ func Listen() {
 	log.Printf("Tunnel session listener ready on UDP :%d", *tunnelPort)
 	log.Printf("TCP/TLS tunnel transport ready on TCP :%d (ALPN %s)", *httpsPort, tunnelALPN)
 
-	tlsConfig := &tls.Config{
-		GetCertificate: certConfig.GetCertificate,
-		NextProtos:     []string{"h2", "http/1.1", "acme-tls/1"},
-		MinVersion:     tls.VersionTLS12,
-	}
-	tlsListener := tls.NewListener(httpListener, tlsConfig)
-
 	quietLog := log.New(io.Discard, "", 0)
 
 	go func() {
-
 		if *allowHttp {
-			plainServer := &http.Server{
-				Addr:              fmt.Sprintf(":%d", *httpPort),
-				Handler:           mux,
-				ReadHeaderTimeout: 30 * time.Second,
-				IdleTimeout:       120 * time.Second,
-				ErrorLog:          quietLog,
-			}
+			plainServer := newHardenedHTTPServer(mux, quietLog)
+			plainServer.Addr = fmt.Sprintf(":%d", *httpPort)
 			if err := plainServer.ListenAndServe(); err != nil && err != http.ErrServerClosed {
 				log.Fatal(formatListenError("tcp", fmt.Sprintf(":%d", *httpPort), err))
 			}
@@ -246,28 +258,17 @@ func Listen() {
 				http.Redirect(w, r, url, http.StatusMovedPermanently)
 			}
 
-			redirectServer := &http.Server{
-				Addr:              fmt.Sprintf(":%d", *httpPort),
-				Handler:           http.HandlerFunc(redirectTLS),
-				ReadHeaderTimeout: 30 * time.Second,
-				IdleTimeout:       120 * time.Second,
-				ErrorLog:          quietLog,
-			}
+			redirectServer := newHardenedHTTPServer(http.HandlerFunc(redirectTLS), quietLog)
+			redirectServer.Addr = fmt.Sprintf(":%d", *httpPort)
 			if err := redirectServer.ListenAndServe(); err != nil && err != http.ErrServerClosed {
 				log.Fatal(formatListenError("tcp", fmt.Sprintf(":%d", *httpPort), err))
 			}
 		}
-
 	}()
 
-	tlsHttpServer := &http.Server{
-		Handler:           mux,
-		ReadHeaderTimeout: 30 * time.Second,
-		IdleTimeout:       120 * time.Second,
-		ErrorLog:          quietLog,
-	}
+	tlsHttpServer := newHardenedHTTPServer(mux, quietLog)
 	go func() {
-		if err := tlsHttpServer.Serve(tlsListener); err != nil && err != http.ErrServerClosed {
+		if err := tlsHttpServer.Serve(httpListener); err != nil && err != http.ErrServerClosed {
 			log.Printf("HTTPS server error: %v", err)
 		}
 	}()
@@ -286,7 +287,27 @@ func Listen() {
 			continue
 		}
 
-		go p.handleConnection(conn, certConfig)
+		ip := limitIPKey(conn.RemoteAddr().String())
+		if connRateLimiter != nil {
+			if allowed, _ := connRateLimiter.Allow(ip); !allowed {
+				metrics.RejectedConnections.Add(1)
+				_ = conn.Close()
+				continue
+			}
+		}
+		if !admission.AcquireConn(ip) {
+			metrics.RejectedConnections.Add(1)
+			_ = conn.Close()
+			continue
+		}
+
+		admitted := &admittedConn{
+			Conn: conn,
+			release: func(ip string) func() {
+				return func() { admission.ReleaseConn(ip) }
+			}(ip),
+		}
+		go p.handleConnection(admitted, certConfig)
 	}
 }
 

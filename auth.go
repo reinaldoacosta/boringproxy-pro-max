@@ -1,6 +1,7 @@
 package main
 
 import (
+	"errors"
 	"sync"
 	"time"
 )
@@ -64,6 +65,10 @@ func (a *Auth) CreateLoginCode(token string) (string, error) {
 		if now.After(entry.expires) {
 			delete(a.loginCodes, key)
 		}
+	}
+
+	if len(a.loginCodes) >= maxPendingLoginCodes {
+		return "", errors.New("too many pending login codes")
 	}
 
 	a.loginCodes[code] = loginCode{

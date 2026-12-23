@@ -6,10 +6,15 @@ package main
 import (
 	"bytes"
 	"crypto/tls"
+	"errors"
 	"io"
 	"net"
 	"time"
 )
+
+const maxClientHelloBytes = 64 << 10
+
+var errClientHelloTooLarge = errors.New("TLS ClientHello exceeds size limit")
 
 type readOnlyConn struct {
 	reader io.Reader
@@ -26,9 +31,13 @@ func (conn readOnlyConn) SetWriteDeadline(t time.Time) error { return nil }
 
 func peekClientHello(reader io.Reader) (*tls.ClientHelloInfo, io.Reader, error) {
 	peekedBytes := new(bytes.Buffer)
-	hello, err := readClientHello(io.TeeReader(reader, peekedBytes))
+	limited := io.LimitReader(reader, maxClientHelloBytes+1)
+	hello, err := readClientHello(io.TeeReader(limited, peekedBytes))
 	if err != nil {
 		return nil, nil, err
+	}
+	if peekedBytes.Len() > maxClientHelloBytes {
+		return nil, nil, errClientHelloTooLarge
 	}
 	return hello, io.MultiReader(peekedBytes, reader), nil
 }
@@ -91,8 +100,8 @@ func NewProxyConn(conn net.Conn, reader io.Reader) *ProxyConn {
 	}
 }
 func (c ProxyConn) CloseWrite() error {
-	if tcpConn, ok := c.conn.(*net.TCPConn); ok {
-		return tcpConn.CloseWrite()
+	if closeWriter, ok := c.conn.(interface{ CloseWrite() error }); ok {
+		return closeWriter.CloseWrite()
 	}
 	return nil
 }

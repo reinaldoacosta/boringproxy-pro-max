@@ -9,78 +9,9 @@ import (
 	"net/http"
 	"net/http/httputil"
 	"strings"
-	"sync"
 	"sync/atomic"
 	"time"
 )
-
-const (
-	basicAuthMaxFailures   = 10
-	basicAuthFailureWindow = time.Minute
-	basicAuthBlockDuration = time.Minute
-)
-
-type basicAuthFailureState struct {
-	failures     int
-	windowStart  time.Time
-	blockedUntil time.Time
-}
-
-var basicAuthFailures = struct {
-	sync.Mutex
-	entries map[string]*basicAuthFailureState
-}{entries: make(map[string]*basicAuthFailureState)}
-
-func basicAuthBlocked(ip string) bool {
-	basicAuthFailures.Lock()
-	defer basicAuthFailures.Unlock()
-
-	now := time.Now()
-	state, ok := basicAuthFailures.entries[ip]
-	if !ok {
-		return false
-	}
-	if now.Before(state.blockedUntil) {
-		return true
-	}
-	if now.Sub(state.windowStart) > basicAuthFailureWindow {
-		delete(basicAuthFailures.entries, ip)
-		return false
-	}
-	return false
-}
-
-func recordBasicAuthFailure(ip string) {
-	basicAuthFailures.Lock()
-	defer basicAuthFailures.Unlock()
-
-	now := time.Now()
-	if len(basicAuthFailures.entries) > 10000 {
-		for key, state := range basicAuthFailures.entries {
-			if now.Sub(state.windowStart) > basicAuthFailureWindow && now.After(state.blockedUntil) {
-				delete(basicAuthFailures.entries, key)
-			}
-		}
-	}
-
-	state, ok := basicAuthFailures.entries[ip]
-	if !ok || now.Sub(state.windowStart) > basicAuthFailureWindow {
-		state = &basicAuthFailureState{windowStart: now}
-		basicAuthFailures.entries[ip] = state
-	}
-	state.failures++
-	if state.failures >= basicAuthMaxFailures {
-		state.blockedUntil = now.Add(basicAuthBlockDuration)
-		state.failures = 0
-		state.windowStart = now
-	}
-}
-
-func clearBasicAuthFailures(ip string) {
-	basicAuthFailures.Lock()
-	defer basicAuthFailures.Unlock()
-	delete(basicAuthFailures.entries, ip)
-}
 
 func remoteHostOnly(addr string) string {
 	if host, _, err := net.SplitHostPort(addr); err == nil {

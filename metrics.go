@@ -23,6 +23,10 @@ type Metrics struct {
 	Reconnects              atomic.Uint64
 	BytesUp                 atomic.Uint64
 	BytesDown               atomic.Uint64
+	RateLimitedRequests     atomic.Uint64
+	RequestsShed            atomic.Uint64
+	RejectedConnections     atomic.Uint64
+	SSELimitRejections      atomic.Uint64
 }
 
 func newMetrics() *Metrics {
@@ -56,6 +60,10 @@ func (m *Metrics) WritePrometheus(w io.Writer, sessions *SessionRegistry) {
 	fmt.Fprintf(w, "boringproxy_reconnects_total %d\n", m.Reconnects.Load())
 	fmt.Fprintf(w, "boringproxy_bytes_up_total %d\n", m.BytesUp.Load())
 	fmt.Fprintf(w, "boringproxy_bytes_down_total %d\n", m.BytesDown.Load())
+	fmt.Fprintf(w, "boringproxy_rate_limited_requests_total %d\n", m.RateLimitedRequests.Load())
+	fmt.Fprintf(w, "boringproxy_requests_shed_total %d\n", m.RequestsShed.Load())
+	fmt.Fprintf(w, "boringproxy_rejected_connections_total %d\n", m.RejectedConnections.Load())
+	fmt.Fprintf(w, "boringproxy_sse_limit_rejections_total %d\n", m.SSELimitRejections.Load())
 	fmt.Fprintf(w, "# HELP boringproxy_goroutines Current goroutine count.\n")
 	fmt.Fprintf(w, "boringproxy_goroutines %d\n", runtime.NumGoroutine())
 	var mem runtime.MemStats

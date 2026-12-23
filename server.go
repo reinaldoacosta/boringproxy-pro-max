@@ -32,6 +32,10 @@ type Server struct {
 	httpListener     *PassthroughListener
 	autoCerts        bool
 	altSvc           string
+	admission        *AdmissionController
+	httpRateLimiter  *ipRateLimiter
+	connRateLimiter  *ipRateLimiter
+	httpTLSConfig    *tls.Config
 }
 
 func hostOnly(host string) string {
@@ -46,33 +50,84 @@ func hostOnly(host string) string {
 	return host
 }
 
+func allowHTTPTLSHost(host string, routes *routeSnapshot, alpn []string) bool {
+	if hasALPN(alpn, "acme-tls/1") {
+		return true
+	}
+	if routes == nil {
+		return false
+	}
+	if routes.AdminDomain != "" && host == routes.AdminDomain {
+		return true
+	}
+	_, exists := routes.Tunnels[host]
+	return exists
+}
+
 func (p *Server) handleHTTPRequest(w http.ResponseWriter, r *http.Request) {
+	tw := newTimeoutResponseWriter(w)
+	defer tw.clearDeadline()
+
+	if p.httpRateLimiter != nil {
+		if allowed, retryAfter := p.httpRateLimiter.Allow(clientIPForLimit(r)); !allowed {
+			if p.metrics != nil {
+				p.metrics.RateLimitedRequests.Add(1)
+			}
+			tw.Header().Set("Retry-After", retryAfterHeader(retryAfter))
+			tw.Header().Set("Connection", "close")
+			http.Error(tw, "Too many requests", http.StatusTooManyRequests)
+			return
+		}
+	}
+
 	if p.altSvc != "" && r.TLS != nil {
-		w.Header().Set("Alt-Svc", p.altSvc)
+		tw.Header().Set("Alt-Svc", p.altSvc)
 	}
 	host := hostOnly(r.Host)
 	routes := p.db.RouteSnapshot()
 
 	if routes.AdminDomain != "" && host == routes.AdminDomain {
+		if !p.admission.AcquireAdminRequest() {
+			if p.metrics != nil {
+				p.metrics.RequestsShed.Add(1)
+			}
+			tw.Header().Set("Retry-After", "1")
+			http.Error(tw, "Server busy", http.StatusServiceUnavailable)
+			return
+		}
+		defer p.admission.ReleaseAdminRequest()
+		p.prepareRequestProtection(tw, r, true)
+
 		if strings.HasPrefix(r.URL.Path, "/api/") {
-			http.StripPrefix("/api", p.api).ServeHTTP(w, r)
+			http.StripPrefix("/api", p.api).ServeHTTP(tw, r)
 		} else {
-			p.webUi.handleWebUiRequest(w, r)
+			p.webUi.handleWebUiRequest(tw, r)
 		}
 		return
 	}
 
 	tunnel, exists := routes.Tunnels[host]
 	if !exists {
-		http.Error(w, fmt.Sprintf("No tunnel attached to %s", host), http.StatusNotFound)
+		http.Error(tw, fmt.Sprintf("No tunnel attached to %s", host), http.StatusNotFound)
 		return
 	}
 	if r.ProtoAtLeast(3, 0) && tunnel.TlsTermination != "server" {
-		http.Error(w, "Tunnel does not support HTTP/3", http.StatusMisdirectedRequest)
+		http.Error(tw, "Tunnel does not support HTTP/3", http.StatusMisdirectedRequest)
 		return
 	}
 
-	p.serveHTTPProxy(w, r, tunnel)
+	if !p.admission.AcquireTunnelRequest(host) {
+		if p.metrics != nil {
+			p.metrics.RequestsShed.Add(1)
+		}
+		tw.Header().Set("Retry-After", "1")
+		http.Error(tw, "Server busy", http.StatusServiceUnavailable)
+		return
+	}
+	defer p.admission.ReleaseTunnelRequest(host)
+	p.prepareRequestProtection(tw, r, false)
+
+	p.serveHTTPProxy(tw, r, tunnel)
 }
 
 func (p *Server) handleConnection(clientConn net.Conn, certConfig *certmagic.Config) {
@@ -97,7 +152,8 @@ func (p *Server) handleConnection(clientConn net.Conn, certConfig *certmagic.Con
 	}
 
 	routes := p.db.RouteSnapshot()
-	tunnel, exists := routes.Tunnels[clientHello.ServerName]
+	host := clientHello.ServerName
+	tunnel, exists := routes.Tunnels[host]
 
 	if exists && tunnel.TlsTermination == "passthrough" {
 		p.serveRawStream(passConn, tunnel)
@@ -107,11 +163,70 @@ func (p *Server) handleConnection(clientConn net.Conn, certConfig *certmagic.Con
 		p.serveServerTLSStream(passConn, tunnel, certConfig)
 		return
 	}
+	if !allowHTTPTLSHost(host, routes, clientHello.SupportedProtos) {
+		if p.metrics != nil {
+			p.metrics.RejectedConnections.Add(1)
+		}
+		_ = clientConn.Close()
+		return
+	}
+	p.serveHTTPTLSConnection(passConn, certConfig)
+}
 
-	p.httpListener.PassConn(passConn)
+func (p *Server) serveHTTPTLSConnection(conn net.Conn, certConfig *certmagic.Config) {
+	if !p.admission.AcquireHandshake() {
+		if p.metrics != nil {
+			p.metrics.RejectedConnections.Add(1)
+		}
+		_ = conn.Close()
+		return
+	}
+	defer p.admission.ReleaseHandshake()
+
+	tlsConfig := p.httpTLSConfig
+	if tlsConfig == nil {
+		var getCertificate func(*tls.ClientHelloInfo) (*tls.Certificate, error)
+		if certConfig != nil {
+			getCertificate = certConfig.GetCertificate
+		}
+		tlsConfig = &tls.Config{
+			GetCertificate: getCertificate,
+			NextProtos:     []string{"h2", "http/1.1", "acme-tls/1"},
+			MinVersion:     tls.VersionTLS12,
+		}
+	}
+
+	tlsConn := tls.Server(conn, tlsConfig)
+	_ = tlsConn.SetDeadline(time.Now().Add(tlsHandshakeTimeout))
+	ctx, cancel := context.WithTimeout(context.Background(), tlsHandshakeTimeout)
+	err := tlsConn.HandshakeContext(ctx)
+	cancel()
+	if err != nil {
+		if p.metrics != nil {
+			p.metrics.TLSHandshakeErrors.Add(1)
+		}
+		_ = tlsConn.Close()
+		return
+	}
+	_ = tlsConn.SetDeadline(time.Time{})
+
+	if tlsConn.ConnectionState().NegotiatedProtocol == "acme-tls/1" {
+		_ = tlsConn.Close()
+		return
+	}
+	p.httpListener.PassConn(tlsConn)
 }
 
 func (p *Server) serveTCPTunnelConnection(conn net.Conn, certConfig *certmagic.Config) {
+	if !p.admission.AcquireHandshake() {
+		if p.metrics != nil {
+			p.metrics.RejectedConnections.Add(1)
+		}
+		_ = conn.Close()
+		return
+	}
+	defer p.admission.ReleaseHandshake()
+
 	tlsConfig := &tls.Config{
 		GetCertificate: certConfig.GetCertificate,
 		NextProtos:     []string{tunnelALPN},
@@ -222,6 +337,22 @@ func (p *Server) serveTunnelSessions(ctx context.Context, transport SessionTrans
 	}
 }
 
+func (p *Server) rejectIncomingSession(session MultiplexedSession, regStream net.Conn, message string) {
+	_ = writeJSONFrame(regStream, &RegisterResponse{Error: message})
+	_ = regStream.Close()
+	// Give the peer a moment to read the rejection before tearing down
+	// the QUIC connection (closing immediately can discard the response).
+	go func() {
+		timer := time.NewTimer(2 * time.Second)
+		defer timer.Stop()
+		select {
+		case <-session.Context().Done():
+		case <-timer.C:
+			_ = session.Close()
+		}
+	}()
+}
+
 func (p *Server) handleIncomingSession(ctx context.Context, session MultiplexedSession) {
 	regCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	header, regStream, err := session.AcceptStream(regCtx)
@@ -236,23 +367,15 @@ func (p *Server) handleIncomingSession(ctx context.Context, session MultiplexedS
 
 	identity, authErr := authorizeConnector(p.db, header)
 	if authErr != nil {
-		_ = writeJSONFrame(regStream, &RegisterResponse{Error: authErr.Error()})
-		_ = regStream.Close()
-		// Give the peer a moment to read the rejection before tearing down
-		// the QUIC connection (closing immediately can discard the response).
-		go func() {
-			timer := time.NewTimer(2 * time.Second)
-			defer timer.Stop()
-			select {
-			case <-session.Context().Done():
-			case <-timer.C:
-				_ = session.Close()
-			}
-		}()
+		p.rejectIncomingSession(session, regStream, authErr.Error())
 		return
 	}
 
-	active := p.sessions.Add(identity, session)
+	active := p.sessions.TryAdd(identity, session)
+	if active == nil {
+		p.rejectIncomingSession(session, regStream, "Too many sessions for client")
+		return
+	}
 	resp := &RegisterResponse{
 		OK:         true,
 		SessionID:  active.ID,

@@ -70,6 +70,16 @@ func (r *SessionRegistry) rebuildLocked() {
 }
 
 func (r *SessionRegistry) Add(identity SessionIdentity, session MultiplexedSession) *ActiveSession {
+	return r.add(identity, session, 0)
+}
+
+// TryAdd adds a connector session subject to a per-client session cap.
+// It returns nil when the client already has the maximum allowed sessions.
+func (r *SessionRegistry) TryAdd(identity SessionIdentity, session MultiplexedSession) *ActiveSession {
+	return r.add(identity, session, maxSessionsPerClient)
+}
+
+func (r *SessionRegistry) add(identity SessionIdentity, session MultiplexedSession, maxPerClient int) *ActiveSession {
 	active := &ActiveSession{
 		ID:          fmt.Sprintf("session-%d", r.nextID.Add(1)),
 		Identity:    identity,
@@ -79,6 +89,10 @@ func (r *SessionRegistry) Add(identity SessionIdentity, session MultiplexedSessi
 
 	key := sessionKey(identity.Owner, identity.ClientName)
 	r.mu.Lock()
+	if maxPerClient > 0 && len(r.byKey[key]) >= maxPerClient {
+		r.mu.Unlock()
+		return nil
+	}
 	r.byKey[key] = append(r.byKey[key], active)
 	r.rebuildLocked()
 	r.mu.Unlock()
